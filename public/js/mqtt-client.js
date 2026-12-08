@@ -78,6 +78,7 @@ export class MqttWsClient {
     this._pongTimer = null;
     this._reconnectTimer = null;
     this._reconnectAttempt = 0;
+    this._blobQueue = Promise.resolve();
   }
 
   on(event, fn) {
@@ -116,6 +117,7 @@ export class MqttWsClient {
   _openSocket() {
     if (this.manuallyClosed) return;
     this.rxBuffer = new Uint8Array(0);
+    this._blobQueue = Promise.resolve();
     this.connected = false;
     this.emit('status', 'connecting');
 
@@ -134,7 +136,16 @@ export class MqttWsClient {
         if (event.data instanceof ArrayBuffer) {
           this._onBytes(new Uint8Array(event.data));
         } else if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
-          event.data.arrayBuffer().then((buf) => this._onBytes(new Uint8Array(buf)));
+          this._blobQueue = this._blobQueue
+            .then(() => event.data.arrayBuffer())
+            .then((buf) => {
+              if (this.ws !== ws) return;
+              this._onBytes(new Uint8Array(buf));
+            })
+            .catch((err) => {
+              if (this.ws !== ws) return;
+              this.emit('error', err);
+            });
         }
       };
 
@@ -278,7 +289,18 @@ export class MqttWsClient {
         multiplier *= 128;
       }
 
-      if (!completeVarInt) break;
+      if (!completeVarInt) {
+        if (idx > 4) {
+          this.rxBuffer = new Uint8Array(0);
+          this.emit('error', new Error('Gói MQTT không hợp lệ (VarInt vượt quá 4 byte)'));
+          try {
+            this.ws?.close();
+          } catch {
+            // ignore
+          }
+        }
+        break;
+      }
       const totalLen = idx + remainingLength;
       if (this.rxBuffer.length < totalLen) break;
 
@@ -294,6 +316,7 @@ export class MqttWsClient {
     switch (packetType) {
       case 2: {
         // CONNACK
+        if (body.length < 2) return;
         const rc = body[1];
         if (rc === 0) {
           this.connected = true;
@@ -314,10 +337,12 @@ export class MqttWsClient {
       }
       case 3: {
         // PUBLISH
+        if (body.length < 2) return;
         const qos = (header >> 1) & 0x03;
         const retain = Boolean(header & 0x01);
         const topicLen = (body[0] << 8) | body[1];
         let offset = 2 + topicLen;
+        if (offset + (qos > 0 ? 2 : 0) > body.length) return;
         const topic = textDecoder.decode(body.slice(2, offset));
 
         let pid = null;

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
+    "test": "node --test tests/protocol-v2.test.mjs",
     "test:mqtt": "node tests/mqtt-check.mjs"
   }
 }
