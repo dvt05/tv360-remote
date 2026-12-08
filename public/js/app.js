@@ -95,7 +95,16 @@ function applyConfigFromUrlHash() {
   if (!match) return;
   const imported = decodeShareConfig(match[1]);
   if (!imported) return;
-  config = { ...config, ...imported };
+  const keepLocalPw =
+    !imported.password &&
+    config.password &&
+    imported.roomId === config.roomId &&
+    imported.brokerUrl === config.brokerUrl;
+  config = {
+    ...config,
+    ...imported,
+    password: keepLocalPw ? config.password : imported.password,
+  };
   saveConfig(config);
   history.replaceState(null, '', window.location.pathname + window.location.search);
   setTimeout(() => showToast(`Đã nhập cấu hình: ${config.deviceName}`), 350);

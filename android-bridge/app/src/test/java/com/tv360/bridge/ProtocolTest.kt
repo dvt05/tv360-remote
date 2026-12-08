@@ -312,12 +312,18 @@ class ProtocolTest {
         assertFalse(Protocol.verifyCommand(fakeSigPing, "", PIN, nowMs = NOW_MS).ok)
         assertFalse(Protocol.verifyCommand(fakeSigPing, "!!!", PIN, nowMs = NOW_MS).ok)
 
-        // Clock skew boundary: +/-120_000L accepted, +/-120_001L rejected
+        // Clock skew boundary: +/-120_000L accepted, +/-120_001L and Long.MIN_VALUE wrap-around rejected
         val fresh = makeSignedCommand(id = "cmd-skew", ts = NOW_MS, type = "PING")
         assertTrue(Protocol.verifyCommand(fresh, ROOM_ID, PIN, nowMs = NOW_MS + 120_000L).ok)
         assertTrue(Protocol.verifyCommand(fresh, ROOM_ID, PIN, nowMs = NOW_MS - 120_000L).ok)
         assertFalse(Protocol.verifyCommand(fresh, ROOM_ID, PIN, nowMs = NOW_MS + 120_001L).ok)
         assertFalse(Protocol.verifyCommand(fresh, ROOM_ID, PIN, nowMs = NOW_MS - 120_001L).ok)
+
+        val minTsCmd = makeSignedCommand(id = "cmd-min-ts", ts = Long.MIN_VALUE, type = "PING")
+        assertFalse(Protocol.verifyCommand(minTsCmd, ROOM_ID, PIN, nowMs = 0L).ok)
+        assertFalse(Protocol.verifyCommand(minTsCmd, ROOM_ID, PIN, nowMs = Long.MAX_VALUE).ok)
+        val maxTsCmd = makeSignedCommand(id = "cmd-max-ts", ts = Long.MAX_VALUE, type = "PING")
+        assertFalse(Protocol.verifyCommand(maxTsCmd, ROOM_ID, PIN, nowMs = -1L).ok)
 
         // Invalid ts types rejected
         val badTsValues = listOf<Any>(JSONObject.NULL, "", false, "not-a-number")

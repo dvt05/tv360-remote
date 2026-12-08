@@ -6,7 +6,6 @@ import java.security.MessageDigest
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
-import kotlin.math.abs
 
 const val COMMAND_SCHEMA_VERSION = 2
 const val MIN_PIN_LENGTH = 4
@@ -147,7 +146,8 @@ object Protocol {
         val ts = parseTimestampMs(cmd)
             ?: return VerifyResult(ok = false, error = "Timestamp không hợp lệ")
 
-        if (abs(nowMs - ts) > COMMAND_MAX_CLOCK_SKEW_MS) {
+        val skew = if (nowMs >= ts) nowMs - ts else ts - nowMs
+        if (skew < 0L || skew > COMMAND_MAX_CLOCK_SKEW_MS) {
             return VerifyResult(ok = false, error = "Gói lệnh đã quá hạn (> 120s)")
         }
 

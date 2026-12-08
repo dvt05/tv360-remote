@@ -317,6 +317,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        dialog.setOnCancelListener {
+            BridgeForegroundService.cancelPairing(this)
+        }
         dialog.setOnDismissListener {
             statusWatchJob?.cancel()
         }

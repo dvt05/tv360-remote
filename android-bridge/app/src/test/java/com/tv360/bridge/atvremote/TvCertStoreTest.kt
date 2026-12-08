@@ -21,6 +21,7 @@ import java.security.interfaces.RSAPublicKey
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -735,6 +736,117 @@ class TvCertStoreTest {
             hungRemoteServer.close()
             synchronized(heldSockets) {
                 heldSockets.forEach { runCatching { it.close() } }
+            }
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun rapidInterleavedStartAndCancelPairingNeverWedgesPairingInProgressOrReconnect() {
+        val clientStore = TvCertStore(tempFolder.newFolder("race-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("race-server"))
+        clientStore.ensureKeyAndCert()
+        clientStore.isPaired = true
+        val serverCtx = serverStore.createSslContext()
+
+        val remoteServer = (serverCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+        }
+        val pairingDropServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val executor = Executors.newFixedThreadPool(4)
+        val firstConnectLatch = CountDownLatch(1)
+        val keyReceivedLatch = CountDownLatch(1)
+        val heldPairingSockets = mutableListOf<java.net.Socket>()
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { connected, state, _ ->
+                if (connected && state == PairingState.PAIRED) {
+                    firstConnectLatch.countDown()
+                }
+            },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = pairingDropServer.localPort,
+            remotePort = remoteServer.localPort
+        )
+
+        try {
+            executor.submit {
+                while (!remoteServer.isClosed) {
+                    try {
+                        (remoteServer.accept() as SSLSocket).use { sock ->
+                            sock.startHandshake()
+                            ProtoWire.writeFramed(sock.outputStream, encodeBytesField(1, encodeVarintField(1, 0x263)))
+                            ProtoWire.decodeRemoteMessage(ProtoWire.readFramed(sock.inputStream)!!)
+                            ProtoWire.writeFramed(sock.outputStream, encodeBytesField(2, encodeVarintField(1, 0x263)))
+                            ProtoWire.decodeRemoteMessage(ProtoWire.readFramed(sock.inputStream)!!)
+                            while (true) {
+                                val frame = ProtoWire.readFramed(sock.inputStream) ?: break
+                                if (ProtoWire.decodeRemoteMessage(frame) is TvRemoteEvent.RemoteKeyInject) {
+                                    keyReceivedLatch.countDown()
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            executor.submit {
+                var counter = 0
+                while (!pairingDropServer.isClosed) {
+                    try {
+                        val s = pairingDropServer.accept()
+                        synchronized(heldPairingSockets) { heldPairingSockets += s }
+                        if (counter++ % 2 == 1) {
+                            Thread.sleep(2)
+                        }
+                        s.close()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            client.start()
+            assertTrue("Initial remote connection failed", firstConnectLatch.await(5, TimeUnit.SECONDS))
+
+            val rounds = 40
+            val barrier = CyclicBarrier(2)
+            val startWorker = executor.submit {
+                for (i in 0 until rounds) {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    client.startPairing()
+                }
+            }
+            val cancelWorker = executor.submit {
+                for (i in 0 until rounds) {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    if (i % 3 == 0) Thread.yield()
+                    client.cancelPairing()
+                }
+            }
+
+            startWorker.get(15, TimeUnit.SECONDS)
+            cancelWorker.get(15, TimeUnit.SECONDS)
+
+            assertFalse("pairingInProgress must NEVER remain stuck true", client.isPairingInProgress)
+            assertTrue(clientStore.isPaired)
+            assertEquals(PairingState.PAIRED, client.pairingState)
+
+            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!client.isConnected && System.nanoTime() < deadlineNs) {
+                Thread.sleep(25)
+            }
+            assertTrue("Expected port 6466 to reconnect after rapid start/cancel race", client.isConnected)
+            assertTrue(client.sendKey(23).isSuccess)
+            assertTrue("Expected TV server to receive key after reconnect", keyReceivedLatch.await(5, TimeUnit.SECONDS))
+        } finally {
+            client.shutdown()
+            pairingDropServer.close()
+            remoteServer.close()
+            synchronized(heldPairingSockets) {
+                heldPairingSockets.forEach { runCatching { it.close() } }
             }
             executor.shutdownNow()
         }

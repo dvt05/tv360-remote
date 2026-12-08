@@ -969,7 +969,7 @@ select {
   gap: 6px;
 }
 
-.channel-editor-row input {
+.field .channel-editor-row input {
   height: 36px;
 }
 
@@ -995,8 +995,8 @@ select {
   gap: 6px;
 }
 
-.yt-editor-row input,
-.yt-editor-row select {
+.field .yt-editor-row input,
+.field .yt-editor-row select {
   height: 36px;
   font-size: 12.5px;
 }
