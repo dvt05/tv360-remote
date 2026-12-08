@@ -170,9 +170,6 @@ object Protocol {
         return VerifyResult(ok = true)
     }
 
-    @Deprecated("Migrated to verifyCommand in Task 7")
-    fun verifyCommandSignature(cmd: JSONObject, pin: String): Boolean = false
-
     private fun hasExactSchemaVersion(cmd: JSONObject): Boolean {
         if (!cmd.has("v") || cmd.isNull("v")) return false
         return when (val v = cmd.opt("v")) {

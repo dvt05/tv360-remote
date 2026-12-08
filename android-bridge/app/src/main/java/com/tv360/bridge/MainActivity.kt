@@ -1,28 +1,44 @@
 package com.tv360.bridge
 
 import android.Manifest
+import android.content.DialogInterface
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var txtMqttStatus: TextView
+    private lateinit var txtRemoteV2Status: TextView
+    private lateinit var txtAccessibilityStatus: TextView
+    private lateinit var txtBatteryStatus: TextView
     private lateinit var txtEngineStatus: TextView
     private lateinit var txtPairingBig: TextView
+    private lateinit var imgQrCode: ImageView
     private lateinit var txtLogs: TextView
 
     private lateinit var edtRoomId: EditText
@@ -31,13 +47,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var edtUsername: EditText
     private lateinit var edtPassword: EditText
 
+    private var qrRenderJob: Job? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
         txtMqttStatus = findViewById(R.id.txtMqttStatus)
+        txtRemoteV2Status = findViewById(R.id.txtRemoteV2Status)
+        txtAccessibilityStatus = findViewById(R.id.txtAccessibilityStatus)
+        txtBatteryStatus = findViewById(R.id.txtBatteryStatus)
         txtEngineStatus = findViewById(R.id.txtEngineStatus)
         txtPairingBig = findViewById(R.id.txtPairingBig)
+        imgQrCode = findViewById(R.id.imgQrCode)
         txtLogs = findViewById(R.id.txtLogs)
 
         edtRoomId = findViewById(R.id.edtRoomId)
@@ -54,10 +76,22 @@ class MainActivity : AppCompatActivity() {
         val btnStart = findViewById<Button>(R.id.btnStartService)
         val btnShortCode = findViewById<Button>(R.id.btnShortCode)
         val btnStop = findViewById<Button>(R.id.btnStopService)
-        val btnTestAdb = findViewById<Button>(R.id.btnTestAdb)
+        val btnPairRemoteV2 = findViewById<Button>(R.id.btnPairRemoteV2)
+        val btnBatteryOptimization = findViewById<Button>(R.id.btnBatteryOptimization)
         val btnAccessibility = findViewById<Button>(R.id.btnAccessibility)
+        val btnTestAdb = findViewById<Button>(R.id.btnTestAdb)
 
         btnStart.setOnClickListener {
+            val rawPin = edtPin.text.toString().trim()
+            if (rawPin.length < MIN_PIN_LENGTH) {
+                Toast.makeText(
+                    this,
+                    "Mã PIN bảo mật phải có ít nhất $MIN_PIN_LENGTH ký tự!",
+                    Toast.LENGTH_LONG
+                ).show()
+                edtPin.requestFocus()
+                return@setOnClickListener
+            }
             val newCfg = readFormConfig(autoStart = true)
             BridgeConfig.save(this, newCfg)
             populateForm(newCfg)
@@ -78,9 +112,36 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnStop.setOnClickListener {
-            val newCfg = readFormConfig(autoStart = false)
+            val existing = BridgeConfig.load(this)
+            val rawPin = edtPin.text.toString().trim()
+            val newCfg = if (rawPin.length >= MIN_PIN_LENGTH) {
+                readFormConfig(autoStart = false)
+            } else {
+                existing.copy(autoStart = false)
+            }
             BridgeConfig.save(this, newCfg)
             BridgeForegroundService.stop(this)
+            Toast.makeText(this, "Đã tạm dừng dịch vụ cầu nối", Toast.LENGTH_SHORT).show()
+        }
+
+        btnPairRemoteV2.setOnClickListener {
+            showPairRemoteV2Dialog()
+        }
+
+        btnBatteryOptimization.setOnClickListener {
+            openBatteryOptimizationSettings()
+        }
+
+        btnAccessibility.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } catch (_: Throwable) {
+                Toast.makeText(
+                    this,
+                    "Vào Cài đặt → Tùy chọn thiết bị → Hỗ trợ tiếp cận để bật TV360 Bridge",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
 
         btnTestAdb.setOnClickListener {
@@ -92,39 +153,211 @@ class MainActivity : AppCompatActivity() {
             BridgeForegroundService.testAdb(this)
         }
 
-        btnAccessibility.setOnClickListener {
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (_: Throwable) {
-                Toast.makeText(this, "Vào Cài đặt → Tùy chọn thiết bị → Hỗ trợ tiếp cận để bật TV360 Bridge", Toast.LENGTH_LONG).show()
-            }
-        }
-
         // Đặt focus mặc định vào nút chính để người dùng Box TV bấm OK là chạy ngay
         btnStart.requestFocus()
 
         lifecycleScope.launch {
             BridgeStateStore.state.collectLatest { st ->
-                txtMqttStatus.text = "MQTT Cloud: ${st.mqttStatus}"
-                txtMqttStatus.setTextColor(
-                    when {
-                        st.mqttConnected -> Color.parseColor("#34D399")
-                        st.running -> Color.parseColor("#FBBF24")
-                        else -> Color.parseColor("#F87171")
-                    }
-                )
-                txtEngineStatus.text = "Động cơ: ${st.engineSummary}"
-                txtLogs.text = if (st.logs.isEmpty()) {
-                    "Chưa có lệnh nào. Mở https://dd552xx3-hub.github.io/tv360-remote/ trên điện thoại và nhập Mã phòng + PIN ở trên."
-                } else {
-                    st.logs.joinToString("\n")
-                }
+                renderBridgeState(st)
             }
         }
 
         // Tự khởi động luôn dịch vụ nền khi vừa mở app lần đầu
         if (!BridgeStateStore.state.value.running && cfg.autoStart) {
             BridgeForegroundService.start(this)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val accReady = TvAccessibilityService.isEnabled()
+        val batteryOk = isBatteryUnrestrictedNow()
+        BridgeStateStore.update {
+            it.copy(
+                accessibilityReady = accReady,
+                batteryUnrestricted = batteryOk
+            )
+        }
+    }
+
+    private fun renderBridgeState(st: BridgeUiState) {
+        txtMqttStatus.text = "MQTT Cloud: ${st.mqttStatus}"
+        txtMqttStatus.setTextColor(
+            when {
+                st.mqttConnected -> Color.parseColor("#34D399")
+                st.running -> Color.parseColor("#FBBF24")
+                else -> Color.parseColor("#F87171")
+            }
+        )
+
+        val (remoteLabel, remoteColor) = when {
+            st.remoteV2Ready -> "Remote v2 (6466): Đã kết nối ✅" to "#34D399"
+            st.pairingState == "awaiting_code" -> "Remote v2 (6466): Đang hiện mã 6 ký tự trên TV..." to "#FBBF24"
+            st.pairingState == "paired" -> "Remote v2 (6466): Đã ghép — đang kết nối..." to "#FBBF24"
+            st.pairingState == "unavailable" -> "Remote v2 (6466): Chưa sẵn sàng (dùng Trợ năng/ADB)" to "#94A3B8"
+            else -> "Remote v2 (6466): Chưa ghép (Bấm Ghép Remote v2)" to "#FBBF24"
+        }
+        txtRemoteV2Status.text = remoteLabel
+        txtRemoteV2Status.setTextColor(Color.parseColor(remoteColor))
+
+        if (st.accessibilityReady) {
+            txtAccessibilityStatus.text = "Trợ năng dự phòng: Đã bật ✅"
+            txtAccessibilityStatus.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            txtAccessibilityStatus.text = "Trợ năng dự phòng: Chưa bật"
+            txtAccessibilityStatus.setTextColor(Color.parseColor("#FBBF24"))
+        }
+
+        if (st.batteryUnrestricted) {
+            txtBatteryStatus.text = "Tối ưu pin: Đã tắt (Chạy bền 24/7) ✅"
+            txtBatteryStatus.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            txtBatteryStatus.text = "Tối ưu pin: Chưa tắt (Có thể bị hệ thống ngủ)"
+            txtBatteryStatus.setTextColor(Color.parseColor("#FBBF24"))
+        }
+
+        txtEngineStatus.text = "Động cơ: ${st.engineSummary}"
+        txtLogs.text = if (st.logs.isEmpty()) {
+            "Chưa có lệnh nào. Mở ${QrCodeGenerator.WEB_REMOTE_BASE_URL} hoặc quét mã QR bên trên bằng điện thoại để điều khiển ngay."
+        } else {
+            st.logs.joinToString("\n")
+        }
+    }
+
+    private fun showPairRemoteV2Dialog() {
+        val density = resources.displayMetrics.density
+        val pad = (16 * density).toInt()
+        val gap = (10 * density).toInt()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+
+        val txtGuide = TextView(this).apply {
+            text = "1. Bấm 'Hiện mã trên TV' để Box hiển thị mã 6 ký tự.\n2. Nhập mã (0-9, A-F) bên dưới rồi bấm Xác nhận."
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 14f
+        }
+        container.addView(txtGuide)
+
+        val btnShowCode = Button(this).apply {
+            text = "Hiện mã trên TV"
+            isAllCaps = false
+            isFocusable = true
+            setTextColor(Color.WHITE)
+            setBackgroundResource(R.drawable.bg_button_tv)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (46 * density).toInt()
+            ).apply {
+                topMargin = gap
+            }
+        }
+        container.addView(btnShowCode)
+
+        val edtCode = EditText(this).apply {
+            hint = "Nhập mã 6 ký tự (VD: A1B2C3)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            filters = arrayOf(InputFilter.LengthFilter(6))
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundResource(R.drawable.bg_input_tv)
+            setPadding(pad, gap, pad, gap)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (46 * density).toInt()
+            ).apply {
+                topMargin = gap
+            }
+        }
+        container.addView(edtCode)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Ghép Remote v2 (Cổng 6466)")
+            .setView(container)
+            .setPositiveButton("Xác nhận", null)
+            .setNegativeButton("Hủy") { d, _ ->
+                BridgeForegroundService.cancelPairing(this)
+                d.dismiss()
+            }
+            .create()
+
+        var statusWatchJob: Job? = null
+        dialog.setOnShowListener {
+            btnShowCode.requestFocus()
+            btnShowCode.setOnClickListener {
+                BridgeForegroundService.startPairing(this)
+                txtGuide.text = "Đang yêu cầu TV hiện mã ghép 6 ký tự..."
+                edtCode.requestFocus()
+            }
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val code = edtCode.text.toString().trim().uppercase(Locale.US)
+                if (!PAIR_HEX_REGEX.matches(code)) {
+                    Toast.makeText(
+                        this,
+                        "Mã ghép đôi phải gồm đúng 6 ký tự hex (0-9, A-F)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    edtCode.requestFocus()
+                    return@setOnClickListener
+                }
+                BridgeForegroundService.finishPairing(this, code)
+                Toast.makeText(this, "Đang xác nhận mã ghép $code...", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            statusWatchJob = lifecycleScope.launch {
+                BridgeStateStore.state.collectLatest { st ->
+                    when {
+                        st.remoteV2Ready -> txtGuide.text = "Remote v2 đã kết nối thành công ✅"
+                        st.pairingState == "awaiting_code" ->
+                            txtGuide.text = "TV đang hiện mã 6 ký tự — hãy nhập vào ô dưới rồi bấm Xác nhận."
+                    }
+                }
+            }
+        }
+        dialog.setOnDismissListener {
+            statusWatchJob?.cancel()
+        }
+        dialog.show()
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        if (isBatteryUnrestrictedNow()) {
+            Toast.makeText(
+                this,
+                "Đã tắt tiết kiệm pin — TV360 Bridge đang chạy bền 24/7 ✅",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        try {
+            val reqIntent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(reqIntent)
+            return
+        } catch (_: Throwable) {
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Throwable) {
+            Toast.makeText(
+                this,
+                "Vào Cài đặt → Ứng dụng → TV360 Bridge → Pin → Không tối ưu hóa",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun isBatteryUnrestrictedNow(): Boolean {
+        return try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -135,6 +368,23 @@ class MainActivity : AppCompatActivity() {
         edtUsername.setText(cfg.username)
         edtPassword.setText(cfg.password)
         txtPairingBig.text = "Mã phòng: ${cfg.roomId}   |   PIN: ${cfg.pin.ifBlank { "(Trống)" }}"
+        refreshQrCode(cfg)
+    }
+
+    private fun refreshQrCode(cfg: BridgeConfig) {
+        qrRenderJob?.cancel()
+        val sizePx = (180 * resources.displayMetrics.density).toInt().coerceIn(240, 512)
+        qrRenderJob = lifecycleScope.launch {
+            val bitmap = withContext(Dispatchers.Default) {
+                runCatching {
+                    val shareUrl = QrCodeGenerator.buildShareUrl(cfg)
+                    QrCodeGenerator.renderBitmap(shareUrl, sizePx)
+                }.getOrNull()
+            }
+            if (bitmap != null) {
+                imgQrCode.setImageBitmap(bitmap)
+            }
+        }
     }
 
     private fun readFormConfig(autoStart: Boolean): BridgeConfig {
@@ -162,5 +412,9 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         }
+    }
+
+    companion object {
+        private val PAIR_HEX_REGEX = Regex("^[0-9A-F]{6}$")
     }
 }

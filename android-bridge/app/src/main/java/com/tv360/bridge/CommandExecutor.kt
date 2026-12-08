@@ -4,9 +4,14 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import com.tv360.bridge.atvremote.AndroidTvRemoteClient
+import kotlinx.coroutines.delay
 import org.json.JSONObject
+import java.text.Normalizer
+import java.util.Locale
 import kotlin.math.roundToInt
 
 data class ExecResult(
@@ -17,7 +22,9 @@ data class ExecResult(
 
 class CommandExecutor(
     private val context: Context,
-    val adbClient: LocalAdbClient
+    val remoteClient: AndroidTvRemoteClient,
+    val adbClient: LocalAdbClient,
+    private val youtubeResolver: YouTubeResolver = YouTubeResolver()
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
@@ -31,6 +38,21 @@ class CommandExecutor(
     @Volatile
     private var lastChannelName: String = ""
 
+    @Volatile
+    private var lastYouTubeTitle: String = ""
+
+    @Volatile
+    private var remotePowerState: Boolean? = null
+
+    @Volatile
+    private var remoteVolumeLevel: Int = -1
+
+    @Volatile
+    private var remoteVolumeMax: Int = -1
+
+    @Volatile
+    private var remoteMuted: Boolean = false
+
     private val friendlyAppNames = mapOf(
         "com.viettel.tv360.tv" to "TV360",
         "com.viettel.tv360" to "TV360",
@@ -42,19 +64,46 @@ class CommandExecutor(
         "com.netflix.ninja" to "Netflix",
         "com.netflix.mediaclient" to "Netflix",
         "com.android.tv.settings" to "Cài đặt",
-        "com.google.android.tvlauncher" to "Trang chủ Android TV"
+        "com.android.settings" to "Cài đặt",
+        "com.google.android.tvlauncher" to "Trang chủ Android TV",
+        "com.google.android.leanbacklauncher" to "Trang chủ Android TV",
+        "com.tv360.bridge" to "TV360 Bridge"
     )
 
-    fun execute(cmd: JSONObject): ExecResult {
-        val type = cmd.optString("type", "")
-        return when (type) {
+    fun updateRemotePower(poweredOn: Boolean) {
+        remotePowerState = poweredOn
+    }
+
+    fun updateRemoteVolume(level: Int, max: Int, muted: Boolean) {
+        remoteVolumeLevel = level
+        remoteVolumeMax = max
+        remoteMuted = muted
+    }
+
+    fun clearRemoteTelemetry() {
+        remotePowerState = null
+        remoteVolumeMax = -1
+    }
+
+    fun isBatteryOptimizationIgnored(): Boolean {
+        return try {
+            powerManager.isIgnoringBatteryOptimizations(context.packageName)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    suspend fun execute(cmd: JSONObject): ExecResult {
+        return when (val type = cmd.optString("type", "")) {
             "PING" -> {
+                remoteClient.triggerReconnectNow()
                 adbClient.ensureConnected()
                 ExecResult(ok = true, detail = "PONG")
             }
             "KEY" -> handleKey(cmd)
             "CHANNEL" -> handleChannel(cmd)
             "APP" -> handleApp(cmd)
+            "YOUTUBE" -> handleYoutube(cmd)
             "TEXT" -> handleText(cmd)
             else -> ExecResult(ok = false, error = "Lệnh không hỗ trợ: $type")
         }
@@ -67,15 +116,22 @@ class CommandExecutor(
             return ExecResult(ok = false, error = "Keycode không hợp lệ: $keycode")
         }
 
-        // Ưu tiên 1: ADB nội bộ (hỗ trợ 100% mọi phím D-Pad, Số, Kênh, Nguồn, Media)
+        // Tầng 1: Android TV Remote v2 (cổng 6466 — bất tử sau mất điện, không cần ADB)
+        if (remoteClient.isConnected && remoteClient.sendKey(keycode).isSuccess) {
+            if (key == "WAKEUP") wakeScreenNative()
+            updateLabelFromKey(key)
+            return ExecResult(ok = true, detail = "Remote v2 phím $key ($keycode)")
+        }
+
+        // Tầng 2: ADB nội bộ (127.0.0.1:5555)
         val adbRes = adbClient.shell("input keyevent $keycode")
         if (adbRes.isSuccess) {
-            if (key == "HOME") lastAppLabel = "Trang chủ Android TV"
-            if (key == "TV") lastAppLabel = "TV360"
+            if (key == "WAKEUP") wakeScreenNative()
+            updateLabelFromKey(key)
             return ExecResult(ok = true, detail = "ADB keyevent $keycode ($key)")
         }
 
-        // Ưu tiên 2: Chế độ dự phòng không cần ADB (Âm lượng, Mở màn, Home, Back)
+        // Tầng 3 & 4: Trợ năng toàn cục + API Hệ thống (AudioManager / WakeLock)
         return when (key) {
             "VOLUME_UP" -> {
                 audioManager.adjustStreamVolume(
@@ -115,9 +171,13 @@ class CommandExecutor(
                         addCategory(Intent.CATEGORY_HOME)
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    context.startActivity(homeIntent)
-                    lastAppLabel = "Trang chủ Android TV"
-                    ExecResult(ok = true, detail = "Intent HOME")
+                    try {
+                        context.startActivity(homeIntent)
+                        lastAppLabel = "Trang chủ Android TV"
+                        ExecResult(ok = true, detail = "Intent HOME")
+                    } catch (e: Throwable) {
+                        ExecResult(ok = false, error = "Không về được Trang chủ: ${e.message ?: "BAL bị chặn"}")
+                    }
                 }
             }
             "BACK" -> {
@@ -127,7 +187,7 @@ class CommandExecutor(
                 } else {
                     ExecResult(
                         ok = false,
-                        error = "Cần bật ADB (Gỡ lỗi USB/Mạng) hoặc Trợ năng trên Box để dùng nút Quay lại"
+                        error = "Cần ghép Remote v2, bật Trợ năng hoặc ADB trên Box để bấm Quay lại"
                     )
                 }
             }
@@ -143,36 +203,109 @@ class CommandExecutor(
                 } else {
                     ExecResult(
                         ok = false,
-                        error = "Cần bật Gỡ lỗi USB/Mạng trên Box để tắt nguồn từ xa"
+                        error = "Cần ghép Remote v2 hoặc bật ADB trên Box để tắt nguồn từ xa"
                     )
                 }
             }
             else -> ExecResult(
                 ok = false,
-                error = "Chưa kết nối ADB (127.0.0.1:5555) — hãy bật Gỡ lỗi USB/Mạng trên Box"
+                error = "Chưa ghép Remote v2 (6466) hoặc kết nối ADB (127.0.0.1:5555) để bấm phím $key"
             )
         }
     }
 
-    private fun handleChannel(cmd: JSONObject): ExecResult {
+    private suspend fun handleChannel(cmd: JSONObject): ExecResult {
         val digits = cmd.optString("number", "").filter { it.isDigit() }
         if (digits.isEmpty() || digits.length > 5) {
             return ExecResult(ok = false, error = "Số kênh không hợp lệ")
         }
-        val name = cmd.optString("name", "")
-        val codes = digits.map { 7 + (it - '0') }.joinToString(" ")
-        val adbRes = adbClient.shell("input keyevent $codes 23")
-        return if (adbRes.isSuccess) {
+        val name = cmd.optString("name", "").trim()
+        val ensureApp = cmd.optBoolean("ensureApp", true)
+        val confirmOk = cmd.optBoolean("confirmOk", false)
+
+        ensureScreenAwake()
+
+        val fgPkg = TvAccessibilityService.lastForegroundPackage
+        val onTv360 = if (fgPkg.isNotBlank()) {
+            fgPkg.contains("tv360", ignoreCase = true)
+        } else {
+            lastAppLabel == "TV360"
+        }
+
+        if (ensureApp && !onTv360) {
+            var switched = false
+            val acc = TvAccessibilityService.instance
+            if (acc != null) {
+                for (pkg in TV360_PACKAGES) {
+                    val intent = resolveLaunchIntent(pkg)
+                    if (intent != null && acc.launchActivitySafely(intent)) {
+                        switched = true
+                        break
+                    }
+                }
+            }
+            if (!switched && remoteClient.isConnected) {
+                switched = remoteClient.sendKey(KEYCODE_TV).isSuccess
+            }
+            if (!switched) {
+                switched = launchFirstMatchingPackage(TV360_PACKAGES, "TV360")?.ok == true
+            }
+            if (switched) {
+                lastAppLabel = "TV360"
+                delay(CHANNEL_APP_SWITCH_DELAY_MS)
+            }
+        }
+
+        val labelSuffix = if (name.isNotEmpty()) " ($name)" else ""
+
+        // Tầng 1: Gửi từng phím số qua Remote v2 (cách nhau 250ms)
+        if (remoteClient.isConnected) {
+            var allSent = true
+            for ((idx, ch) in digits.withIndex()) {
+                if (idx > 0) delay(CHANNEL_DIGIT_DELAY_MS)
+                val code = 7 + (ch - '0')
+                if (remoteClient.sendKey(code).isFailure) {
+                    allSent = false
+                    break
+                }
+            }
+            if (allSent) {
+                if (confirmOk) {
+                    delay(CHANNEL_DIGIT_DELAY_MS)
+                    remoteClient.sendKey(KEYCODE_DPAD_CENTER)
+                }
+                lastAppLabel = "TV360"
+                lastChannelNumber = digits
+                lastChannelName = name
+                return ExecResult(ok = true, detail = "Remote v2 chuyển kênh $digits$labelSuffix")
+            }
+        }
+
+        // Tầng 2: Dự phòng qua ADB
+        var adbOk = true
+        for ((idx, ch) in digits.withIndex()) {
+            if (idx > 0) delay(CHANNEL_DIGIT_DELAY_MS)
+            val code = 7 + (ch - '0')
+            if (adbClient.shell("input keyevent $code").isFailure) {
+                adbOk = false
+                break
+            }
+        }
+        if (adbOk) {
+            if (confirmOk) {
+                delay(CHANNEL_DIGIT_DELAY_MS)
+                adbClient.shell("input keyevent $KEYCODE_DPAD_CENTER")
+            }
             lastAppLabel = "TV360"
             lastChannelNumber = digits
             lastChannelName = name
-            ExecResult(ok = true, detail = "Chuyển kênh $digits ($name)")
-        } else {
-            ExecResult(
-                ok = false,
-                error = "Chuyển kênh số cần kết nối ADB (127.0.0.1:5555) trên Box"
-            )
+            return ExecResult(ok = true, detail = "ADB chuyển kênh $digits$labelSuffix")
         }
+
+        return ExecResult(
+            ok = false,
+            error = "Chuyển kênh số cần ghép Remote v2 (6466) hoặc kết nối ADB (127.0.0.1:5555) trên Box"
+        )
     }
 
     private fun handleApp(cmd: JSONObject): ExecResult {
@@ -183,35 +316,91 @@ class CommandExecutor(
         if (fallbacks != null) {
             for (i in 0 until fallbacks.length()) {
                 val pkg = fallbacks.optString(i, "").trim()
-                if (pkg.isNotEmpty()) candidates.add(pkg)
+                if (pkg.isNotEmpty() && pkg !in candidates) candidates.add(pkg)
             }
         }
-        val displayName = cmd.optString("name", primary)
-        val pm = context.packageManager
+        if (candidates.isEmpty()) {
+            return ExecResult(ok = false, error = "Thiếu tên gói ứng dụng")
+        }
 
-        // Cách 1: Mở trực tiếp bằng Android Intent (chạy tốt ngay cả khi không có ADB!)
-        for (pkg in candidates) {
-            val intent = pm.getLeanbackLaunchIntentForPackage(pkg)
-                ?: pm.getLaunchIntentForPackage(pkg)
-            if (intent != null) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val displayName = cmd.optString("name", primary).ifBlank { primary }
+        ensureScreenAwake()
+
+        return launchFirstMatchingPackage(candidates, displayName)
+            ?: ExecResult(ok = false, error = "Không tìm thấy ứng dụng $displayName trên Box")
+    }
+
+    private fun handleYoutube(cmd: JSONObject): ExecResult {
+        val rawInput = cmd.optString("input", "")
+        val mode = cmd.optString("mode", "autoplay")
+        val fallbackTitle = cmd.optString("title", "")
+
+        val resolved = youtubeResolver.resolve(rawInput, mode, fallbackTitle).getOrElse { err ->
+            return ExecResult(ok = false, error = err.message ?: "Link YouTube không hợp lệ")
+        }
+
+        ensureScreenAwake()
+        val launchUrl = resolved.launchUrl
+
+        // Tầng 1: Remote v2 AppLink (mở thẳng video/kênh, vượt BAL 100%)
+        if (remoteClient.isConnected && remoteClient.launchAppLink(launchUrl).isSuccess) {
+            lastAppLabel = "YouTube"
+            lastYouTubeTitle = resolved.title
+            return ExecResult(ok = true, detail = "Remote v2 mở YouTube: ${resolved.title}")
+        }
+
+        // Tầng 2: Trợ năng vượt BAL mở ACTION_VIEW
+        val acc = TvAccessibilityService.instance
+        if (acc != null) {
+            for (pkg in YOUTUBE_TARGET_PACKAGES) {
+                val intent = buildYouTubeViewIntent(launchUrl, pkg)
+                if (pkg == null && intent.resolveActivity(context.packageManager) == null) continue
+                if (acc.launchActivitySafely(intent)) {
+                    lastAppLabel = "YouTube"
+                    lastYouTubeTitle = resolved.title
+                    return ExecResult(ok = true, detail = "Trợ năng mở YouTube: ${resolved.title}")
+                }
+            }
+        }
+
+        // Tầng 3: ADB am start
+        val safeUrl = escapeSingleQuotes(launchUrl)
+        for (pkg in YOUTUBE_TARGET_PACKAGES) {
+            val pkgArg = if (pkg != null) " -p $pkg" else ""
+            val adbRes = adbClient.shell("am start -a android.intent.action.VIEW -d '$safeUrl'$pkgArg")
+            val out = adbRes.getOrDefault("")
+            if (adbRes.isSuccess &&
+                !out.contains("Error:", ignoreCase = true) &&
+                !out.contains("Exception", ignoreCase = true)
+            ) {
+                lastAppLabel = "YouTube"
+                lastYouTubeTitle = resolved.title
+                return ExecResult(ok = true, detail = "ADB mở YouTube: ${resolved.title}")
+            }
+        }
+
+        // Tầng 4: Fallback Intent từ Service (Android 10+ có thể chặn BAL khi chạy ngầm)
+        for (pkg in YOUTUBE_TARGET_PACKAGES) {
+            val intent = buildYouTubeViewIntent(launchUrl, pkg)
+            if (pkg == null && intent.resolveActivity(context.packageManager) == null) continue
+            try {
                 context.startActivity(intent)
-                lastAppLabel = displayName
-                return ExecResult(ok = true, detail = "Mở $displayName ($pkg)")
+                lastAppLabel = "YouTube"
+                lastYouTubeTitle = resolved.title
+                val balWarning = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    " (Cảnh báo: Android 10+ có thể chặn mở ngầm nếu chưa ghép Remote v2 hoặc bật Trợ năng)"
+                } else {
+                    ""
+                }
+                return ExecResult(ok = true, detail = "Intent mở YouTube: ${resolved.title}$balWarning")
+            } catch (_: Throwable) {
             }
         }
 
-        // Cách 2: Dự phòng qua ADB monkey
-        for (pkg in candidates) {
-            if (!pkg.matches(Regex("^[a-zA-Z0-9._]+$"))) continue
-            val res = adbClient.shell("monkey -p $pkg -c android.intent.category.LEANBACK_LAUNCHER 1")
-            if (res.isSuccess && !res.getOrDefault("").contains("No activities found")) {
-                lastAppLabel = displayName
-                return ExecResult(ok = true, detail = "ADB mở $displayName ($pkg)")
-            }
-        }
-
-        return ExecResult(ok = false, error = "Không tìm thấy ứng dụng $displayName trên Box")
+        return ExecResult(
+            ok = false,
+            error = "Không mở được YouTube trên Box (hãy ghép Remote v2, bật Trợ năng hoặc cài YouTube)"
+        )
     }
 
     private fun handleText(cmd: JSONObject): ExecResult {
@@ -222,20 +411,107 @@ class CommandExecutor(
         if (raw.isEmpty()) return ExecResult(ok = false, error = "Nội dung trống")
         val submit = cmd.optBoolean("submit", true)
 
-        // Chuyển khoảng trắng thành %s và bọc nháy đơn an toàn cho shell
-        val adbEncoded = raw.replace(" ", "%s")
-        val shellSafe = "'" + adbEncoded.replace("'", "'\\''") + "'"
-        val fullCmd = if (submit) {
-            "input text $shellSafe && input keyevent 66"
-        } else {
-            "input text $shellSafe"
-        }
+        val fullCmd = buildAdbTextCommand(raw, submit)
+            ?: return ExecResult(ok = false, error = "Nội dung chỉ hỗ trợ ký tự hợp lệ khi gõ qua ADB")
 
         val res = adbClient.shell(fullCmd)
         return if (res.isSuccess) {
             ExecResult(ok = true, detail = "Đã gửi chữ: $raw")
         } else {
             ExecResult(ok = false, error = "Gõ chữ từ xa cần bật ADB (127.0.0.1:5555) trên Box")
+        }
+    }
+
+    private fun launchFirstMatchingPackage(candidates: List<String>, displayName: String): ExecResult? {
+        val acc = TvAccessibilityService.instance
+
+        // Tầng 1: Trợ năng (vượt BAL trên Android 10–14)
+        if (acc != null) {
+            for (pkg in candidates) {
+                val intent = resolveLaunchIntent(pkg) ?: continue
+                if (acc.launchActivitySafely(intent)) {
+                    lastAppLabel = displayName
+                    return ExecResult(ok = true, detail = "Trợ năng mở $displayName ($pkg)")
+                }
+            }
+        }
+
+        // Trên Android 10+, ưu tiên ADB monkey nếu đã nối sẵn vì Service.startActivity có thể bị BAL chặn im lặng
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && adbClient.isConnected) {
+            for (pkg in candidates) {
+                if (launchPackageViaAdb(pkg)) {
+                    lastAppLabel = displayName
+                    return ExecResult(ok = true, detail = "ADB mở $displayName ($pkg)")
+                }
+            }
+        }
+
+        // Tầng 2: Intent trực tiếp
+        for (pkg in candidates) {
+            val intent = resolveLaunchIntent(pkg) ?: continue
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                context.startActivity(intent)
+                lastAppLabel = displayName
+                val balWarning = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    " (Android 10+ có thể chặn mở ngầm nếu chưa bật Trợ năng/ADB)"
+                } else {
+                    ""
+                }
+                return ExecResult(ok = true, detail = "Mở $displayName ($pkg)$balWarning")
+            } catch (_: Throwable) {
+            }
+        }
+
+        // Tầng 3: Dự phòng ADB monkey
+        for (pkg in candidates) {
+            if (launchPackageViaAdb(pkg)) {
+                lastAppLabel = displayName
+                return ExecResult(ok = true, detail = "ADB mở $displayName ($pkg)")
+            }
+        }
+
+        return null
+    }
+
+    private fun resolveLaunchIntent(pkg: String): Intent? {
+        val pm = context.packageManager
+        return pm.getLeanbackLaunchIntentForPackage(pkg)
+            ?: pm.getLaunchIntentForPackage(pkg)
+    }
+
+    private fun launchPackageViaAdb(pkg: String): Boolean {
+        if (!SAFE_PACKAGE_REGEX.matches(pkg)) return false
+        val leanbackRes = adbClient.shell("monkey -p $pkg -c android.intent.category.LEANBACK_LAUNCHER 1")
+        if (leanbackRes.isSuccess && !leanbackRes.getOrDefault("").contains("No activities found")) {
+            return true
+        }
+        val launcherRes = adbClient.shell("monkey -p $pkg -c android.intent.category.LAUNCHER 1")
+        return launcherRes.isSuccess && !launcherRes.getOrDefault("").contains("No activities found")
+    }
+
+    private fun buildYouTubeViewIntent(url: String, packageName: String?): Intent {
+        return Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (packageName != null) {
+                setPackage(packageName)
+            }
+        }
+    }
+
+    private fun updateLabelFromKey(key: String) {
+        when (key) {
+            "HOME" -> lastAppLabel = "Trang chủ Android TV"
+            "TV" -> lastAppLabel = "TV360"
+        }
+    }
+
+    private fun ensureScreenAwake() {
+        if (!powerManager.isInteractive) {
+            wakeScreenNative()
+            if (remoteClient.isConnected) {
+                remoteClient.sendKey(KEYCODE_WAKEUP)
+            }
         }
     }
 
@@ -251,33 +527,152 @@ class CommandExecutor(
         }
     }
 
+    private fun resolveCurrentAppName(fgPkg: String): String {
+        if (fgPkg.isBlank()) return lastAppLabel
+        friendlyAppNames[fgPkg]?.let { return it }
+        return try {
+            val ai = context.packageManager.getApplicationInfo(fgPkg, 0)
+            context.packageManager.getApplicationLabel(ai).toString().takeIf { it.isNotBlank() } ?: lastAppLabel
+        } catch (_: Throwable) {
+            lastAppLabel
+        }
+    }
+
     fun buildStateJson(online: Boolean = true): String {
-        val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val volPct = ((curVol.toFloat() / maxVol.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
-        val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
-        val isScreenOn = powerManager.isInteractive
+        val remoteConnected = remoteClient.isConnected
+        val (volPct, muted) = if (remoteConnected && remoteVolumeMax > 0) {
+            val pct = ((remoteVolumeLevel.toFloat() / remoteVolumeMax.toFloat()) * 100f)
+                .roundToInt()
+                .coerceIn(0, 100)
+            pct to remoteMuted
+        } else {
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val pct = ((curVol.toFloat() / maxVol.toFloat()) * 100f).roundToInt().coerceIn(0, 100)
+            pct to audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+        }
+
+        val powerOn = if (remoteConnected) {
+            remotePowerState ?: powerManager.isInteractive
+        } else {
+            powerManager.isInteractive
+        }
 
         val fgPkg = TvAccessibilityService.lastForegroundPackage
-        val currentApp = friendlyAppNames[fgPkg] ?: lastAppLabel
+        val currentApp = resolveCurrentAppName(fgPkg)
+        val inYouTube = fgPkg.contains("youtube", ignoreCase = true) || currentApp.equals("YouTube", ignoreCase = true)
+        val rawScreenTitle = TvAccessibilityService.lastScreenTitle.trim()
+        val screenTitle = if (rawScreenTitle.isNotBlank()) {
+            rawScreenTitle
+        } else if (inYouTube && lastYouTubeTitle.isNotBlank()) {
+            lastYouTubeTitle
+        } else {
+            ""
+        }
+
+        val pairingLower = remoteClient.pairingState.name.lowercase(Locale.US)
+        val adbOk = adbClient.isConnected
+        val accOk = TvAccessibilityService.isEnabled()
+        val batteryOk = isBatteryOptimizationIgnored()
 
         val engine = when {
-            adbClient.isConnected -> "adb"
-            TvAccessibilityService.isEnabled() -> "accessibility"
+            remoteConnected -> "atv_remote_v2"
+            adbOk -> "adb"
+            accOk -> "accessibility"
             else -> "basic"
+        }
+
+        val enginesObj = JSONObject().apply {
+            put("remoteV2", if (remoteConnected) "connected" else pairingLower)
+            put("adb", adbOk)
+            put("accessibility", accOk)
+            put("batteryUnrestricted", batteryOk)
         }
 
         return JSONObject().apply {
             put("online", online)
-            put("power", isScreenOn)
+            put("power", powerOn)
             put("volume", volPct)
             put("muted", muted)
             put("currentApp", currentApp)
+            put("currentPackage", fgPkg)
+            put("screenTitle", screenTitle)
             if (lastChannelNumber.isNotEmpty()) put("channelNumber", lastChannelNumber)
             if (lastChannelName.isNotEmpty()) put("channelName", lastChannelName)
             put("engine", engine)
-            put("model", Build.MODEL)
+            put("engines", enginesObj)
+            put("pairingState", pairingLower)
+            put("model", Build.MODEL ?: "Android TV")
+            put("appVersion", APP_VERSION)
             put("updatedAt", System.currentTimeMillis())
         }.toString()
+    }
+
+    companion object {
+        const val APP_VERSION = "2.0.0"
+        private const val KEYCODE_DPAD_CENTER = 23
+        private const val KEYCODE_TV = 170
+        private const val KEYCODE_WAKEUP = 224
+        private const val CHANNEL_APP_SWITCH_DELAY_MS = 1200L
+        private const val CHANNEL_DIGIT_DELAY_MS = 250L
+
+        private val TV360_PACKAGES = listOf(
+            "com.viettel.tv360.tv",
+            "com.viettel.tv360",
+            "vn.viettel.tv360"
+        )
+        private val YOUTUBE_TARGET_PACKAGES = listOf(
+            "com.google.android.youtube.tv",
+            "com.google.android.youtube",
+            null
+        )
+
+        private val COMBINING_MARKS_REGEX = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val WHITESPACE_RUN_REGEX = Regex("\\s+")
+        private val SAFE_PACKAGE_REGEX = Regex("^[a-zA-Z0-9._]+$")
+
+        fun stripVietnameseDiacritics(input: String): String {
+            val replaced = input.replace('Đ', 'D').replace('đ', 'd')
+            val normalized = Normalizer.normalize(replaced, Normalizer.Form.NFD)
+            return COMBINING_MARKS_REGEX.replace(normalized, "")
+        }
+
+        fun escapeSingleQuotes(value: String): String = value.replace("'", "'\\''")
+
+        /**
+         * Chuẩn hóa văn bản tiếng Việt sang ASCII không dấu và đóng gói thành lệnh `adb shell input text`
+         * an toàn (escape dấu nháy đơn, thay khoảng trắng bằng `%s`, bảo toàn `%s` nguyên bản nếu có).
+         */
+        fun buildAdbTextCommand(rawText: String, submit: Boolean): String? {
+            val stripped = stripVietnameseDiacritics(rawText)
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .replace('\t', ' ')
+                .trim()
+            val asciiOnly = buildString(stripped.length) {
+                for (ch in stripped) {
+                    if (ch.code in 0x20..0x7E) append(ch)
+                }
+            }.trim()
+            if (asciiOnly.isEmpty()) return null
+
+            val chunks = ArrayList<String>(2)
+            var start = 0
+            var idx = asciiOnly.indexOf("%s")
+            while (idx >= 0) {
+                chunks += asciiOnly.substring(start, idx + 1)
+                start = idx + 1
+                idx = asciiOnly.indexOf("%s", start)
+            }
+            if (start < asciiOnly.length) {
+                chunks += asciiOnly.substring(start)
+            }
+
+            val textCommands = chunks.joinToString(" && ") { chunk ->
+                val encodedSpaces = WHITESPACE_RUN_REGEX.replace(chunk, "%s")
+                "input text '${escapeSingleQuotes(encodedSpaces)}'"
+            }
+            return if (submit) "$textCommands && input keyevent 66" else textCommands
+        }
     }
 }

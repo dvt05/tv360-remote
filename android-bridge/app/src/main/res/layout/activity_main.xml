@@ -40,7 +40,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="TV360 Bridge — Cầu nối 4G / MQTT"
+                    android:text="TV360 Bridge v2 — Cầu nối 4G / MQTT"
                     android:textColor="#F8FAFC"
                     android:textSize="20sp"
                     android:textStyle="bold" />
@@ -49,50 +49,118 @@
                     android:id="@+id/txtSubtitle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Cài đặt 1 lần, điều khiển từ xa mọi nơi không cần chung WiFi"
+                    android:text="Quét QR bằng điện thoại &amp; ghép Remote v2 để chạy bền bất tử sau mất điện"
                     android:textColor="#94A3B8"
                     android:textSize="13sp" />
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Status Card -->
+        <!-- Status + QR Card (2-column TV 16:9 friendly) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="14dp"
             android:background="@drawable/bg_card"
-            android:orientation="vertical"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
             android:padding="16dp">
 
-            <TextView
-                android:id="@+id/txtMqttStatus"
-                android:layout_width="match_parent"
+            <!-- Left Column: 4 Status Indicators + Room/PIN -->
+            <LinearLayout
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:text="MQTT Cloud: Chưa khởi chạy"
-                android:textColor="#FBBF24"
-                android:textSize="16sp"
-                android:textStyle="bold" />
+                android:layout_weight="1"
+                android:orientation="vertical"
+                android:paddingEnd="16dp">
 
-            <TextView
-                android:id="@+id/txtEngineStatus"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="Động cơ điều khiển: Đang kiểm tra ADB (127.0.0.1:5555)..."
-                android:textColor="#CBD5E1"
-                android:textSize="14sp" />
+                <TextView
+                    android:id="@+id/txtMqttStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="MQTT Cloud: Chưa khởi chạy"
+                    android:textColor="#FBBF24"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
 
-            <TextView
-                android:id="@+id/txtPairingBig"
-                android:layout_width="match_parent"
+                <TextView
+                    android:id="@+id/txtRemoteV2Status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="5dp"
+                    android:text="Remote v2 (6466): Đang kiểm tra..."
+                    android:textColor="#CBD5E1"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/txtAccessibilityStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="5dp"
+                    android:text="Trợ năng dự phòng: Chưa bật"
+                    android:textColor="#CBD5E1"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/txtBatteryStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="5dp"
+                    android:text="Tối ưu pin: Đang kiểm tra..."
+                    android:textColor="#CBD5E1"
+                    android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/txtEngineStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Động cơ điều khiển: Đang kiểm tra..."
+                    android:textColor="#94A3B8"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/txtPairingBig"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:background="#0B101C"
+                    android:padding="10dp"
+                    android:text="Mã phòng: ...  |  PIN: ..."
+                    android:textColor="#38BDF8"
+                    android:textSize="17sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <!-- Right Column: Crisp White-Padded QR Code -->
+            <LinearLayout
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:background="#0B101C"
-                android:padding="10dp"
-                android:text="Mã phòng: ...  |  PIN: ..."
-                android:textColor="#38BDF8"
-                android:textSize="17sp"
-                android:textStyle="bold" />
+                android:gravity="center_horizontal"
+                android:orientation="vertical">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="#FFFFFF"
+                    android:padding="10dp">
+
+                    <ImageView
+                        android:id="@+id/imgQrCode"
+                        android:layout_width="180dp"
+                        android:layout_height="180dp"
+                        android:contentDescription="Mã QR ghép nối TV360 Remote"
+                        android:scaleType="fitCenter" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="196dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:gravity="center"
+                    android:text="Quét QR bằng điện thoại để điều khiển ngay"
+                    android:textColor="#94A3B8"
+                    android:textSize="12sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Config Card -->
@@ -107,7 +175,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Cấu hình ghép nối (Nhập giống trên Web App điện thoại)"
+                android:text="Cấu hình ghép nối (Quét QR hoặc nhập tay trên Web App)"
                 android:textColor="#F8FAFC"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -158,7 +226,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Mã PIN bảo mật (6 số)"
+                        android:text="Mã PIN bảo mật (tối thiểu 4 số)"
                         android:textColor="#94A3B8"
                         android:textSize="12sp" />
 
@@ -269,10 +337,10 @@
                     android:layout_weight="1"
                     android:background="@drawable/bg_button_tv"
                     android:focusable="true"
-                    android:text="Tạo mã ngắn dễ nhập"
+                    android:text="Tạo mã ngắn"
                     android:textAllCaps="false"
                     android:textColor="#FFFFFF"
-                    android:textSize="13sp" />
+                    android:textSize="14sp" />
 
                 <Button
                     android:id="@+id/btnStopService"
@@ -296,29 +364,64 @@
                 android:orientation="horizontal">
 
                 <Button
-                    android:id="@+id/btnTestAdb"
+                    android:id="@+id/btnPairRemoteV2"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_button_tv"
+                    android:focusable="true"
+                    android:text="Ghép Remote v2 (Bất tử sau mất điện)"
+                    android:textAllCaps="false"
+                    android:textColor="#34D399"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnBatteryOptimization"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/bg_button_tv"
+                    android:focusable="true"
+                    android:text="Tắt tiết kiệm pin (24/7)"
+                    android:textAllCaps="false"
+                    android:textColor="#FBBF24"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <!-- Action Buttons Row 3 -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnAccessibility"
                     android:layout_width="0dp"
                     android:layout_height="46dp"
                     android:layout_marginEnd="6dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_button_tv"
                     android:focusable="true"
-                    android:text="Kết nối ADB (127.0.0.1:5555)"
+                    android:text="Bật Trợ năng dự phòng"
                     android:textAllCaps="false"
-                    android:textColor="#38BDF8"
+                    android:textColor="#34D399"
                     android:textSize="13sp" />
 
                 <Button
-                    android:id="@+id/btnAccessibility"
+                    android:id="@+id/btnTestAdb"
                     android:layout_width="0dp"
                     android:layout_height="46dp"
                     android:layout_marginStart="6dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_button_tv"
                     android:focusable="true"
-                    android:text="Bật Trợ năng dự phòng"
+                    android:text="Kết nối ADB (Dự phòng)"
                     android:textAllCaps="false"
-                    android:textColor="#34D399"
+                    android:textColor="#38BDF8"
                     android:textSize="13sp" />
             </LinearLayout>
         </LinearLayout>
