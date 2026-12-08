@@ -5,6 +5,7 @@ on:
     branches: ["main"]
     paths:
       - "android-bridge/**"
+      - "tests/**"
       - ".github/workflows/build-apk.yml"
   workflow_dispatch:
 
@@ -14,9 +15,18 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Web Protocol v2 Unit Tests
+        run: node --test tests/protocol-v2.test.mjs
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -29,15 +39,56 @@ jobs:
         with:
           gradle-version: 8.9
 
-      - name: Build TV360-Bridge APK
+      - name: Run Android Unit Tests
         working-directory: android-bridge
-        run: gradle assembleDebug --no-daemon
+        run: gradle testDebugUnitTest --no-daemon
 
-      - name: Prepare APK artifact
+      - name: Build TV360-Bridge APK (Release or Debug fallback)
+        working-directory: android-bridge
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          mkdir -p dist
-          cp android-bridge/app/build/outputs/apk/debug/app-debug.apk dist/TV360-Bridge.apk
-          ls -lh dist/TV360-Bridge.apk
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP:-/tmp}/tv360-release.jks"
+          cleanup() {
+            if [ -f "$KEYSTORE_PATH" ]; then
+              shred -u "$KEYSTORE_PATH" 2>/dev/null || rm -f "$KEYSTORE_PATH"
+            fi
+          }
+          trap cleanup EXIT
+
+          mkdir -p ../dist
+          if [ -n "${KEYSTORE_BASE64//[[:space:]]/}" ] && [ -n "${KEYSTORE_PASSWORD//[[:space:]]/}" ] && [ -n "${KEY_ALIAS//[[:space:]]/}" ] && [ -n "${KEY_PASSWORD//[[:space:]]/}" ]; then
+            echo "Đã phát hiện đủ Release Keystore Secrets — đang build bản Release APK..."
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            if [ ! -s "$KEYSTORE_PATH" ]; then
+              echo "::error::Giải mã KEYSTORE_BASE64 thất bại (file rỗng)."
+              exit 1
+            fi
+            export KEYSTORE_FILE="$KEYSTORE_PATH"
+            export KEYSTORE_PASSWORD
+            export KEY_ALIAS
+            export KEY_PASSWORD
+            gradle assembleRelease --no-daemon
+            cp app/build/outputs/apk/release/app-release.apk ../dist/TV360-Bridge.apk
+          else
+            echo "::warning::Chưa cấu hình đầy đủ Release Keystore Secrets — đang build bản Debug APK"
+            gradle assembleDebug --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk ../dist/TV360-Bridge.apk
+          fi
+          ls -lh ../dist/TV360-Bridge.apk
+
+      - name: Cleanup Temporary Release Keystore
+        if: always()
+        run: |
+          KEYSTORE_PATH="${RUNNER_TEMP:-/tmp}/tv360-release.jks"
+          if [ -f "$KEYSTORE_PATH" ]; then
+            shred -u "$KEYSTORE_PATH" 2>/dev/null || rm -f "$KEYSTORE_PATH"
+          fi
 
       - name: Upload APK Workflow Artifact
         uses: actions/upload-artifact@v4
@@ -49,12 +100,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           TAG="bridge-latest"
+          TITLE="TV360 Bridge v2.0.0 APK (Bản mới nhất)"
+          NOTES=$(cat <<'EOF'
+          **TV360 Bridge v2.0.0** — Ứng dụng cầu nối cài lên Box Viettel TV360 để điều khiển từ xa qua 4G/MQTT (~100 km, không cần chung WiFi):
+
+          - **Android TV Remote v2 (cổng 6466/6467):** Ghép 1 lần qua mã 6 ký tự (không cần bật Nhà phát triển / ADB), tự kết nối lại sau mất điện hoặc mất mạng.
+          - **YouTube 1 chạm (On-Box Resolver):** Tự phân giải link video, livestream (`@handle/live`) và từ khóa tiếng Việt để mở phát thẳng toàn màn hình trên YouTube TV.
+          - **Mã QR ghép nối ngay trên TV:** Quét bằng điện thoại để mở Web Remote đã điền sẵn Mã phòng & PIN (mặc định không nhúng mật khẩu Broker riêng).
+          - **Bảo mật HMAC-SHA256 v2:** Ký toàn bộ gói lệnh, chống replay (120s), Direct Boot & Foreground Service `specialUse` chạy bền 24/7.
+          EOF
+          )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/TV360-Bridge.apk --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
           else
             gh release create "$TAG" dist/TV360-Bridge.apk \
-              --title "TV360 Bridge APK (Bản mới nhất)" \
-              --notes "Ứng dụng cầu nối cài lên Box Viettel TV360 để điều khiển từ xa qua 4G/MQTT (không cần chung WiFi)." \
+              --title "$TITLE" \
+              --notes "$NOTES" \
               --latest
           fi
