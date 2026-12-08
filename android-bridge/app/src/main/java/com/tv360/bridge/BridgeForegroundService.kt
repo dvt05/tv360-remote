@@ -116,6 +116,9 @@ class BridgeForegroundService : Service() {
     @Volatile
     private var lastLoggedRemoteKey: String = ""
 
+    @Volatile
+    private var serviceDestroyed: Boolean = false
+
     private var lastContextPublishUptimeMs: Long = 0L
     private var trailingContextPublishJob: Job? = null
 
@@ -186,7 +189,10 @@ class BridgeForegroundService : Service() {
             ACTION_TEST_ADB -> {
                 promoteToForeground("Đang thử kết nối ADB nội bộ...")
                 ensureMqttRunningIfConfigured()
-                scope.launch { runAdbProbe() }
+                scope.launch {
+                    runAdbProbe()
+                    restoreNotificationOrStopIfIdle(startId)
+                }
                 return START_STICKY
             }
             ACTION_PAIR_START -> {
@@ -202,6 +208,7 @@ class BridgeForegroundService : Service() {
                     }
                     updateEngineStatusUi()
                     publishStateNow()
+                    restoreNotificationOrStopIfIdle(startId)
                 }
                 return START_STICKY
             }
@@ -218,6 +225,7 @@ class BridgeForegroundService : Service() {
                     }
                     updateEngineStatusUi()
                     publishStateNow()
+                    restoreNotificationOrStopIfIdle(startId)
                 }
                 return START_STICKY
             }
@@ -229,6 +237,7 @@ class BridgeForegroundService : Service() {
                     BridgeStateStore.log("Đã hủy phiên ghép Remote v2")
                     updateEngineStatusUi()
                     publishStateNow()
+                    restoreNotificationOrStopIfIdle(startId)
                 }
                 return START_STICKY
             }
@@ -247,6 +256,27 @@ class BridgeForegroundService : Service() {
         if (cfg.autoStart) {
             startMqttBridge(cfg)
         }
+    }
+
+    private fun restoreNotificationOrStopIfIdle(startId: Int) {
+        if (serviceDestroyed) return
+        if (mqttClient != null) {
+            val cfg = currentConfig
+            val st = BridgeStateStore.state.value
+            val text = if (st.mqttConnected && cfg != null) {
+                "Online · Phòng ${cfg.roomId}"
+            } else {
+                st.mqttStatus
+            }
+            updateNotification(text)
+            return
+        }
+        if (remoteClient.pairingState == PairingState.AWAITING_CODE) {
+            updateNotification("TV đang hiện mã Remote v2 — nhập 6 ký tự trên TV")
+            return
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
     }
 
     private fun startCommandWorker() {
@@ -496,6 +526,7 @@ class BridgeForegroundService : Service() {
     }
 
     private fun updateNotification(text: String) {
+        if (serviceDestroyed) return
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(NOTIF_ID, buildNotification(text))
     }
@@ -573,6 +604,7 @@ class BridgeForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
         super.onDestroy()
         TvAccessibilityService.onContextChanged = null
         TvAccessibilityService.onServiceStatusChanged = null

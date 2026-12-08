@@ -1,7 +1,9 @@
 package com.tv360.bridge
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CommandExecutorUtilsTest {
@@ -50,5 +52,18 @@ class CommandExecutorUtilsTest {
             CommandExecutor.buildAdbTextCommand("50%s off", submit = false)
         )
         assertNull(CommandExecutor.buildAdbTextCommand("   \r\n  ", submit = true))
+    }
+
+    @Test
+    fun android10PlusBalWarningAndAdbFallbackPreferenceBehaveExplicitly() {
+        assertFalse(CommandExecutor.shouldPreferAdbBeforeStartActivity(28))
+        assertTrue(CommandExecutor.shouldPreferAdbBeforeStartActivity(29))
+        assertTrue(CommandExecutor.shouldPreferAdbBeforeStartActivity(34))
+
+        assertEquals("Intent HOME", CommandExecutor.formatIntentLaunchDetail("Intent HOME", 28))
+        val api29Home = CommandExecutor.formatIntentLaunchDetail("Intent HOME", 29)
+        assertTrue(api29Home.startsWith("Intent HOME"))
+        assertTrue(api29Home.contains("Android 10+"))
+        assertTrue(api29Home.contains("Remote v2"))
     }
 }

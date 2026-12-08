@@ -174,7 +174,10 @@ class CommandExecutor(
                     try {
                         context.startActivity(homeIntent)
                         lastAppLabel = "Trang chủ Android TV"
-                        ExecResult(ok = true, detail = "Intent HOME")
+                        ExecResult(
+                            ok = true,
+                            detail = formatIntentLaunchDetail("Intent HOME", Build.VERSION.SDK_INT)
+                        )
                     } catch (e: Throwable) {
                         ExecResult(ok = false, error = "Không về được Trang chủ: ${e.message ?: "BAL bị chặn"}")
                     }
@@ -364,18 +367,20 @@ class CommandExecutor(
         }
 
         // Tầng 3: ADB am start
-        val safeUrl = escapeSingleQuotes(launchUrl)
-        for (pkg in YOUTUBE_TARGET_PACKAGES) {
-            val pkgArg = if (pkg != null) " -p $pkg" else ""
-            val adbRes = adbClient.shell("am start -a android.intent.action.VIEW -d '$safeUrl'$pkgArg")
-            val out = adbRes.getOrDefault("")
-            if (adbRes.isSuccess &&
-                !out.contains("Error:", ignoreCase = true) &&
-                !out.contains("Exception", ignoreCase = true)
-            ) {
-                lastAppLabel = "YouTube"
-                lastYouTubeTitle = resolved.title
-                return ExecResult(ok = true, detail = "ADB mở YouTube: ${resolved.title}")
+        if (adbClient.ensureConnected()) {
+            val safeUrl = escapeSingleQuotes(launchUrl)
+            for (pkg in YOUTUBE_TARGET_PACKAGES) {
+                val pkgArg = if (pkg != null) " -p $pkg" else ""
+                val adbRes = adbClient.shell("am start -a android.intent.action.VIEW -d '$safeUrl'$pkgArg")
+                val out = adbRes.getOrDefault("")
+                if (adbRes.isSuccess &&
+                    !out.contains("Error:", ignoreCase = true) &&
+                    !out.contains("Exception", ignoreCase = true)
+                ) {
+                    lastAppLabel = "YouTube"
+                    lastYouTubeTitle = resolved.title
+                    return ExecResult(ok = true, detail = "ADB mở YouTube: ${resolved.title}")
+                }
             }
         }
 
@@ -387,12 +392,13 @@ class CommandExecutor(
                 context.startActivity(intent)
                 lastAppLabel = "YouTube"
                 lastYouTubeTitle = resolved.title
-                val balWarning = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    " (Cảnh báo: Android 10+ có thể chặn mở ngầm nếu chưa ghép Remote v2 hoặc bật Trợ năng)"
-                } else {
-                    ""
-                }
-                return ExecResult(ok = true, detail = "Intent mở YouTube: ${resolved.title}$balWarning")
+                return ExecResult(
+                    ok = true,
+                    detail = formatIntentLaunchDetail(
+                        "Intent mở YouTube: ${resolved.title}",
+                        Build.VERSION.SDK_INT
+                    )
+                )
             } catch (_: Throwable) {
             }
         }
@@ -436,8 +442,8 @@ class CommandExecutor(
             }
         }
 
-        // Trên Android 10+, ưu tiên ADB monkey nếu đã nối sẵn vì Service.startActivity có thể bị BAL chặn im lặng
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && adbClient.isConnected) {
+        // Trên Android 10+, thử kết nối & mở qua ADB monkey trước startActivity để tránh bị BAL chặn im lặng
+        if (shouldPreferAdbBeforeStartActivity(Build.VERSION.SDK_INT) && adbClient.ensureConnected()) {
             for (pkg in candidates) {
                 if (launchPackageViaAdb(pkg)) {
                     lastAppLabel = displayName
@@ -453,21 +459,21 @@ class CommandExecutor(
             try {
                 context.startActivity(intent)
                 lastAppLabel = displayName
-                val balWarning = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    " (Android 10+ có thể chặn mở ngầm nếu chưa bật Trợ năng/ADB)"
-                } else {
-                    ""
-                }
-                return ExecResult(ok = true, detail = "Mở $displayName ($pkg)$balWarning")
+                return ExecResult(
+                    ok = true,
+                    detail = formatIntentLaunchDetail("Mở $displayName ($pkg)", Build.VERSION.SDK_INT)
+                )
             } catch (_: Throwable) {
             }
         }
 
-        // Tầng 3: Dự phòng ADB monkey
-        for (pkg in candidates) {
-            if (launchPackageViaAdb(pkg)) {
-                lastAppLabel = displayName
-                return ExecResult(ok = true, detail = "ADB mở $displayName ($pkg)")
+        // Tầng 3: Dự phòng ADB monkey (cho Android < 10 khi Intent thất bại)
+        if (adbClient.ensureConnected()) {
+            for (pkg in candidates) {
+                if (launchPackageViaAdb(pkg)) {
+                    lastAppLabel = displayName
+                    return ExecResult(ok = true, detail = "ADB mở $displayName ($pkg)")
+                }
             }
         }
 
@@ -638,6 +644,16 @@ class CommandExecutor(
         }
 
         fun escapeSingleQuotes(value: String): String = value.replace("'", "'\\''")
+
+        internal fun shouldPreferAdbBeforeStartActivity(sdkInt: Int): Boolean =
+            sdkInt >= Build.VERSION_CODES.Q
+
+        internal fun formatIntentLaunchDetail(baseDetail: String, sdkInt: Int): String =
+            if (sdkInt >= Build.VERSION_CODES.Q) {
+                "$baseDetail (⚠️ Android 10+ có thể chặn mở từ nền — hãy ghép Remote v2 hoặc bật Trợ năng)"
+            } else {
+                baseDetail
+            }
 
         /**
          * Chuẩn hóa văn bản tiếng Việt sang ASCII không dấu và đóng gói thành lệnh `adb shell input text`
