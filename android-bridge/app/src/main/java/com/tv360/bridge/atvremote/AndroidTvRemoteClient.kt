@@ -79,7 +79,6 @@ class AndroidTvRemoteClient(
 
     private val shuttingDown = AtomicBoolean(false)
     private val pairingInProgress = AtomicBoolean(false)
-    private val pairingCancelled = AtomicBoolean(false)
     private val pairingAttemptSeq = AtomicLong(0L)
     private val remoteAttemptSeq = AtomicLong(0L)
     private val connectedFlag = AtomicBoolean(false)
@@ -157,15 +156,14 @@ class AndroidTvRemoteClient(
         val mySeq = pairingAttemptSeq.incrementAndGet()
         pairingInProgress.set(true)
         cancelScheduledReconnect()
-        closePairingSocketsQuietly()
+        closePairingSocketsIfCurrent(mySeq)
         closeRemoteSession()
 
         synchronized(pairingLock) {
             if (shuttingDown.get() || pairingAttemptSeq.get() != mySeq) {
                 return Result.failure(IOException("Phiên ghép đôi đã bị hủy hoặc thay thế"))
             }
-            pairingCancelled.set(false)
-            closePairingSession()
+            closePairingSocketsIfCurrent(mySeq)
 
             return try {
                 val (_, clientCert) = certStore.ensureKeyAndCert()
@@ -213,6 +211,9 @@ class AndroidTvRemoteClient(
                 }
                 if (!promoted) {
                     closeQuietly(socket)
+                    if (pairingAttemptSeq.get() == mySeq) {
+                        pairingInProgress.set(false)
+                    }
                     return Result.failure(IOException("Phiên ghép đôi đã bị hủy"))
                 }
 
@@ -221,12 +222,12 @@ class AndroidTvRemoteClient(
                 updateState(false, PairingState.AWAITING_CODE, "TV ($serverLabel) đang hiện mã 6 ký tự")
                 Result.success("TV ($serverLabel) đang hiển thị mã ghép 6 ký tự")
             } catch (e: Throwable) {
-                closePairingSession()
+                closePairingSocketsIfCurrent(mySeq)
                 val isCurrentAttempt = pairingAttemptSeq.get() == mySeq
                 if (isCurrentAttempt) {
                     pairingInProgress.set(false)
                 }
-                if (!shuttingDown.get() && !pairingCancelled.get() && isCurrentAttempt) {
+                if (!shuttingDown.get() && isCurrentAttempt) {
                     val nextState = when {
                         certStore.isPaired -> PairingState.PAIRED
                         e is ConnectAttemptFailedException -> PairingState.UNAVAILABLE
@@ -277,25 +278,27 @@ class AndroidTvRemoteClient(
                     throw IOException("TV từ chối xác nhận mã ghép (status=${resp.status})")
                 }
 
-                lastGoodHost = session.host
-                closePairingSession()
-                val isCurrentAttempt = pairingAttemptSeq.get() == mySeq
-                if (isCurrentAttempt) {
-                    pairingInProgress.set(false)
-                    certStore.isPaired = true
-                    backoffMs = INITIAL_BACKOFF_MS
-                    handshakeDropCount = 0
-                    updateState(false, PairingState.PAIRED, "Đã ghép đôi — đang kết nối Remote v2...")
-                    scheduleReconnect(0L)
+                closePairingSocketsIfCurrent(mySeq)
+                val isCurrentAttempt = !shuttingDown.get() && pairingAttemptSeq.get() == mySeq
+                if (!isCurrentAttempt) {
+                    return Result.failure(IllegalStateException("Phiên ghép đôi đã bị hủy hoặc thay thế"))
                 }
+
+                lastGoodHost = session.host
+                pairingInProgress.set(false)
+                certStore.isPaired = true
+                backoffMs = INITIAL_BACKOFF_MS
+                handshakeDropCount = 0
+                updateState(false, PairingState.PAIRED, "Đã ghép đôi — đang kết nối Remote v2...")
+                scheduleReconnect(0L)
                 Result.success("Ghép đôi Android TV Remote v2 thành công")
             } catch (e: Throwable) {
-                closePairingSession()
+                closePairingSocketsIfCurrent(mySeq)
                 val isCurrentAttempt = pairingAttemptSeq.get() == mySeq
                 if (isCurrentAttempt) {
                     pairingInProgress.set(false)
                 }
-                if (!shuttingDown.get() && !pairingCancelled.get() && isCurrentAttempt) {
+                if (!shuttingDown.get() && isCurrentAttempt) {
                     val fallbackState = if (certStore.isPaired) PairingState.PAIRED else PairingState.UNPAIRED
                     updateState(false, fallbackState, "Ghép đôi thất bại: ${e.message}")
                     if (certStore.isPaired) {
@@ -311,16 +314,14 @@ class AndroidTvRemoteClient(
      * Cancels any active pairing session immediately without blocking on socket reads.
      */
     fun cancelPairing() {
-        val mySeq = pairingAttemptSeq.incrementAndGet()
-        pairingCancelled.set(true)
-        closePairingSocketsQuietly()
+        val cancelSeq = pairingAttemptSeq.incrementAndGet()
+        closePairingSocketsIfCurrent(cancelSeq)
         synchronized(pairingLock) {
-            closePairingSession()
-            if (pairingAttemptSeq.get() == mySeq) {
-                pairingInProgress.set(false)
-            }
+            if (pairingAttemptSeq.get() != cancelSeq) return
+            closePairingSocketsIfCurrent(cancelSeq)
+            pairingInProgress.set(false)
         }
-        if (shuttingDown.get() || pairingAttemptSeq.get() != mySeq) return
+        if (shuttingDown.get() || pairingAttemptSeq.get() != cancelSeq) return
         if (certStore.isPaired) {
             updateState(connectedFlag.get(), PairingState.PAIRED, "Đã hủy phiên ghép mới")
             scheduleReconnect(0L)
@@ -362,11 +363,9 @@ class AndroidTvRemoteClient(
     fun shutdown() {
         shuttingDown.set(true)
         pairingAttemptSeq.incrementAndGet()
-        pairingCancelled.set(true)
         cancelScheduledReconnect()
-        closePairingSocketsQuietly()
+        closeAllPairingSockets()
         closeRemoteSession()
-        closePairingSession()
         connectedFlag.set(false)
         scheduler.shutdownNow()
         remoteExecutor.shutdownNow()
@@ -684,12 +683,18 @@ class AndroidTvRemoteClient(
     }
 
     private fun isPairingAborted(expectedPairingSeq: Long): Boolean =
-        shuttingDown.get() || pairingCancelled.get() || pairingAttemptSeq.get() != expectedPairingSeq
+        shuttingDown.get() || pairingAttemptSeq.get() != expectedPairingSeq
 
     private fun isRemoteAborted(expectedRemoteSeq: Long): Boolean =
         shuttingDown.get() || pairingInProgress.get() || activePairing != null || remoteAttemptSeq.get() != expectedRemoteSeq
 
-    private fun closePairingSocketsQuietly() {
+    private fun closePairingSocketsIfCurrent(expectedSeq: Long) {
+        pairingSockets.drainAll(shouldDrain = { pairingAttemptSeq.get() == expectedSeq }) {
+            activePairing = null
+        }.forEach(::closeQuietly)
+    }
+
+    private fun closeAllPairingSockets() {
         pairingSockets.drainAll {
             activePairing = null
         }.forEach(::closeQuietly)
@@ -699,10 +704,6 @@ class AndroidTvRemoteClient(
         val bytes = ProtoWire.readFramed(input)
             ?: throw EOFException("TV đã đóng luồng ghép nối")
         return ProtoWire.decodeOuterMessage(bytes)
-    }
-
-    private fun closePairingSession() {
-        closePairingSocketsQuietly()
     }
 
     private fun closeRemoteSession() {
@@ -779,7 +780,11 @@ class AndroidTvRemoteClient(
             onCleared()
         }
 
-        fun drainAll(onDrain: () -> Unit): List<Socket> = synchronized(lock) {
+        fun drainAll(
+            shouldDrain: () -> Boolean = { true },
+            onDrain: () -> Unit
+        ): List<Socket> = synchronized(lock) {
+            if (!shouldDrain()) return emptyList()
             onDrain()
             val drained = ArrayList<Socket>(3)
             connectSocket?.let { drained += it; connectSocket = null }
