@@ -7,7 +7,6 @@ import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
-import kotlin.math.isFinite
 
 const val COMMAND_SCHEMA_VERSION = 2
 const val MIN_PIN_LENGTH = 4
