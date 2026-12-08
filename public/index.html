@@ -39,11 +39,39 @@
 
     <!-- Live Box Telemetry -->
     <section class="telemetry-bar" aria-live="polite">
-      <div class="telemetry-left">
-        <span class="badge badge-wait" id="boxBadge">Chờ Box...</span>
-        <span class="telemetry-text" id="boxDetail">Chưa nhận tín hiệu từ Box</span>
+      <div class="telemetry-top">
+        <div class="telemetry-left">
+          <span class="badge badge-wait" id="boxBadge">Chờ Box...</span>
+          <span class="telemetry-text" id="boxDetail">Chưa nhận tín hiệu từ Box</span>
+        </div>
+        <button class="telemetry-ping" id="btnPingBox" title="Bấm để kiểm tra ping tới Box">PING</button>
       </div>
-      <button class="telemetry-ping" id="btnPingBox" title="Bấm để kiểm tra ping tới Box">PING</button>
+      <div class="telemetry-context" id="boxScreenTitle" style="display:none;"></div>
+    </section>
+
+    <!-- Android TV Remote v2 Pairing Banner -->
+    <section class="pair-banner" id="pairRemoteBanner" style="display:none;" aria-live="polite">
+      <div class="pair-banner-head">
+        <div>
+          <strong id="pairBannerTitle">Ghép Remote v2 (Bất tử sau mất điện)</strong>
+          <p class="hint" id="pairBannerDesc">Ghép 1 lần qua mã 6 ký tự trên TV để điều khiển ổn định không cần ADB.</p>
+        </div>
+        <button type="button" class="btn-primary pair-start-btn" id="btnPairStart">Ghép Remote v2</button>
+      </div>
+      <form class="pair-code-form" id="pairCodeForm" style="display:none;">
+        <input
+          type="text"
+          class="text-input pair-code-input"
+          id="pairCodeInput"
+          maxlength="6"
+          autocomplete="off"
+          autocapitalize="characters"
+          placeholder="Mã 6 ký tự (VD: A1B2C3)"
+          aria-label="Mã ghép đôi 6 ký tự trên TV"
+        />
+        <button type="submit" class="btn-primary" id="btnPairConfirm">Xác nhận</button>
+        <button type="button" class="btn-secondary" id="btnPairCancel">Hủy</button>
+      </form>
     </section>
 
     <!-- Main Tactile Remote Body -->
@@ -123,20 +151,45 @@
       </div>
     </main>
 
-    <!-- Bottom Multi-Mode Deck: Numpad / Media+Keyboard / Telemetry Log -->
+    <!-- Bottom Multi-Mode Deck: YouTube / Numpad / Media+Keyboard / Telemetry Log -->
     <section class="deck">
       <div class="tab-bar" role="tablist">
-        <button class="tab-btn active" data-tab="numpad" role="tab">Phím số 0–9</button>
-        <button class="tab-btn" data-tab="media" role="tab">Media & Gõ chữ</button>
-        <button class="tab-btn" data-tab="logs" role="tab">Nhật ký MQTT</button>
+        <button class="tab-btn active" data-tab="youtube" role="tab" aria-selected="true">YouTube</button>
+        <button class="tab-btn" data-tab="numpad" role="tab" aria-selected="false">Phím số</button>
+        <button class="tab-btn" data-tab="media" role="tab" aria-selected="false">Media/Gõ</button>
+        <button class="tab-btn" data-tab="logs" role="tab" aria-selected="false">Nhật ký</button>
       </div>
 
-      <!-- Tab 1: Numpad -->
-      <div class="tab-panel active" id="tab-numpad">
+      <!-- Tab 1: YouTube 1 chạm -->
+      <div class="tab-panel active" id="tab-youtube">
+        <form class="text-send-form" id="ytPlayForm">
+          <input
+            type="text"
+            class="text-input"
+            id="ytInput"
+            placeholder="Dán link YouTube hoặc gõ từ khóa tiếng Việt..."
+            autocomplete="off"
+          />
+          <button type="submit" class="btn-primary" id="btnYtPlay">Phát ngay</button>
+        </form>
+        <label class="check-row" for="ytAutoplayCheck">
+          <input type="checkbox" id="ytAutoplayCheck" checked />
+          <span>Tự phát video đầu tiên</span>
+        </label>
+        <div class="yt-section-label">YouTube yêu thích (1 chạm)</div>
+        <div class="yt-presets-grid" id="ytPresetsGrid"></div>
+      </div>
+
+      <!-- Tab 2: Numpad -->
+      <div class="tab-panel" id="tab-numpad">
         <div class="dial-preview">
           <span>Nhập số kênh TV360:</span>
           <span class="dial-digits" id="dialDigits">---</span>
         </div>
+        <label class="check-row" for="chkChannelEnsureApp">
+          <input type="checkbox" id="chkChannelEnsureApp" checked />
+          <span>Tự mở TV360 trước khi bấm số</span>
+        </label>
         <div class="numpad-grid">
           <button class="r-btn num-btn" data-digit="1">1</button>
           <button class="r-btn num-btn" data-digit="2">2</button>
@@ -153,7 +206,7 @@
         </div>
       </div>
 
-      <!-- Tab 2: Media & Keyboard -->
+      <!-- Tab 3: Media & Keyboard -->
       <div class="tab-panel" id="tab-media">
         <div class="media-row">
           <button class="r-btn" data-key="MEDIA_REWIND" title="Tua lùi">
@@ -179,7 +232,7 @@
         <p class="hint">Mẹo: Mở ô tìm kiếm trên YouTube/TV360, gõ chữ tại đây rồi bấm <b>Gửi</b> để tìm cực nhanh thay vì bấm từng chữ bằng mũi tên.</p>
       </div>
 
-      <!-- Tab 3: Live MQTT + ADB Debug Log -->
+      <!-- Tab 4: Live MQTT + ADB/Remote Preview Log -->
       <div class="tab-panel" id="tab-logs">
         <div class="log-box" id="logBox">
           <div class="log-item"><span class="log-time">--:--:--</span> Sẵn sàng khởi tạo kết nối MQTT...</div>
@@ -195,7 +248,7 @@
     <div class="sim-banner">
       <div>
         <strong>Thử bấm xuyên 4G ngay bây giờ!</strong>
-        <span>Mở Box TV360 Giả lập trên tab khác để test tín hiệu MQTT thật.</span>
+        <span>Mở Box TV360 Giả lập v2 trên tab khác để test YouTube, Ghép Remote & MQTT thật.</span>
       </div>
       <a class="sim-link" id="openSimulatorLink" href="./simulator.html" target="_blank" rel="noopener">Mở Box giả lập</a>
     </div>
@@ -225,7 +278,7 @@
       </div>
 
       <div class="field">
-        <label for="cfgPin">Mã PIN bảo mật 6 số (chống người lạ gửi lệnh)</label>
+        <label for="cfgPin">Mã PIN bảo mật (bắt buộc tối thiểu 4 ký tự, khuyên dùng 6 số)</label>
         <div class="field-row">
           <input type="text" id="cfgPin" inputmode="numeric" maxlength="12" />
           <button type="button" class="btn-secondary" id="btnGenPin">Ngẫu nhiên</button>
@@ -252,6 +305,16 @@
       <div class="divider"></div>
 
       <div class="field">
+        <label class="check-row" for="cfgChannelConfirmOk">
+          <input type="checkbox" id="cfgChannelConfirmOk" />
+          <span>Tự bấm OK sau khi nhập số kênh</span>
+        </label>
+        <p class="hint">Mặc định tắt để tránh bấm nhầm banner khi TV360 đang ở màn hình Home. Chỉ bật nếu Box yêu cầu nhấn OK để xác nhận kênh.</p>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
         <label>Danh sách kênh bấm nhanh (1 chạm)</label>
         <div class="channel-editor-list" id="channelEditorList"></div>
         <button type="button" class="btn-secondary" id="btnAddChannel" style="margin-top:4px;">+ Thêm kênh yêu thích</button>
@@ -260,7 +323,20 @@
       <div class="divider"></div>
 
       <div class="field">
+        <label>Danh sách YouTube yêu thích (1 chạm)</label>
+        <div class="yt-editor-list" id="ytEditorList"></div>
+        <button type="button" class="btn-secondary" id="btnAddYtPreset" style="margin-top:4px;">+ Thêm nút YouTube yêu thích</button>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="field">
         <label>Chia sẻ cho người nhà (mở link là điều khiển được luôn)</label>
+        <label class="check-row" for="cfgShareIncludePassword">
+          <input type="checkbox" id="cfgShareIncludePassword" />
+          <span>Bao gồm mật khẩu Broker riêng vào link chia sẻ</span>
+        </label>
+        <p class="hint hint-warn">⚠ Cảnh báo bảo mật: Nếu bật mục này, link chia sẻ sẽ chứa mật khẩu Broker MQTT riêng của bạn. Chỉ gửi qua tin nhắn riêng tư đáng tin cậy.</p>
         <button type="button" class="btn-secondary" id="btnCopyShareLink">Sao chép đường link ghép nối sẵn</button>
       </div>
 

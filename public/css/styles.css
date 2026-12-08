@@ -173,14 +173,77 @@ select {
 /* Telemetry card */
 .telemetry-bar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
   padding: 9px 12px;
   border-radius: var(--radius-md);
   background: rgba(17, 24, 39, 0.88);
   border: 1px solid var(--border);
   font-size: 12px;
+}
+
+.telemetry-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.telemetry-context {
+  font-size: 11.5px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-top: 5px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+/* Android TV Remote v2 Pairing Banner */
+.pair-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(238, 0, 51, 0.08));
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+.pair-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pair-banner-head strong {
+  display: block;
+  font-size: 12.5px;
+  color: #fde68a;
+  margin-bottom: 2px;
+}
+
+.pair-start-btn {
+  height: 36px;
+  padding: 0 12px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.pair-code-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pair-code-input {
+  text-transform: uppercase;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-weight: 700;
+  letter-spacing: 2px;
+  text-align: center;
 }
 
 .telemetry-left {
@@ -519,8 +582,8 @@ select {
 
 .tab-bar {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
   background: #0b101b;
   padding: 4px;
   border-radius: 12px;
@@ -530,11 +593,13 @@ select {
   border: none;
   background: transparent;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
-  padding: 8px 6px;
+  padding: 8px 4px;
   border-radius: 9px;
   cursor: pointer;
+  white-space: nowrap;
+  text-align: center;
   transition: background 0.15s ease, color 0.15s ease;
 }
 
@@ -552,6 +617,78 @@ select {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* Shared Checkbox Row & YouTube Tab */
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.check-row input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.yt-section-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.45px;
+  margin-top: 2px;
+}
+
+.yt-presets-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.yt-preset-btn {
+  min-height: 54px;
+  padding: 9px 11px;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 4px;
+  text-align: left;
+}
+
+.yt-preset-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.yt-preset-mode {
+  font-size: 10px;
+  font-weight: 600;
+  color: #fca5a5;
+  background: rgba(238, 0, 51, 0.16);
+  border: 1px solid rgba(238, 0, 51, 0.3);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.yt-preset-mode.is-browse {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.3);
 }
 
 /* Numpad */
@@ -785,7 +922,7 @@ select {
 }
 
 .field select,
-.field input {
+.field input:not([type='checkbox']) {
   width: 100%;
   height: 40px;
   padding: 0 11px;
@@ -797,6 +934,12 @@ select {
   -webkit-user-select: text;
 }
 
+.field .check-row {
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
 .hint {
   font-size: 11.5px;
   color: var(--text-muted);
@@ -804,15 +947,20 @@ select {
   margin: 0;
 }
 
+.hint-warn {
+  color: #fbbf24;
+}
+
 .divider {
   height: 1px;
   background: var(--border);
 }
 
-.channel-editor-list {
+.channel-editor-list,
+.yt-editor-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .channel-editor-row {
@@ -823,6 +971,34 @@ select {
 
 .channel-editor-row input {
   height: 36px;
+}
+
+.yt-editor-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 11px;
+  background: rgba(11, 16, 27, 0.72);
+  border: 1px solid var(--border);
+}
+
+.yt-editor-top {
+  display: grid;
+  grid-template-columns: 1fr 34px;
+  gap: 6px;
+}
+
+.yt-editor-bottom {
+  display: grid;
+  grid-template-columns: 1fr 116px;
+  gap: 6px;
+}
+
+.yt-editor-row input,
+.yt-editor-row select {
+  height: 36px;
+  font-size: 12.5px;
 }
 
 .btn-danger-sm {
@@ -1001,4 +1177,54 @@ select {
 
 .tv-sleep-overlay.show {
   display: grid;
+}
+
+.tv-pair-overlay {
+  position: absolute;
+  inset: 0;
+  display: none;
+  place-items: center;
+  background: rgba(6, 10, 20, 0.88);
+  backdrop-filter: blur(4px);
+  padding: 20px;
+  text-align: center;
+  z-index: 5;
+}
+
+.tv-pair-overlay.show {
+  display: grid;
+}
+
+.tv-pair-card {
+  background: #111827;
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  border-radius: 16px;
+  padding: 18px 24px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tv-pair-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #fde68a;
+}
+
+.tv-pair-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: 6px;
+  color: #ffffff;
+}
+
+.sim-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  align-items: center;
+  font-size: 12px;
+  color: #cbd5e1;
 }

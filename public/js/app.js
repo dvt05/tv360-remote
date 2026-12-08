@@ -2,6 +2,8 @@ import { MqttWsClient } from './mqtt-client.js';
 import {
   ANDROID_KEYS,
   BROKER_PRESETS,
+  DEFAULT_YOUTUBE_PRESETS,
+  MIN_PIN_LENGTH,
   QUICK_APPS,
   buildTopics,
   commandToAdbPreview,
@@ -11,6 +13,7 @@ import {
   generatePin,
   generateRoomId,
   loadConfig,
+  normalizeYouTubeInput,
   sanitizeRoomId,
   saveConfig,
 } from './protocol.js';
@@ -22,13 +25,21 @@ if ('serviceWorker' in navigator) {
   });
 }
 
+const ENGINE_LABELS = {
+  atv_remote_v2: 'Remote v2',
+  adb: 'ADB',
+  accessibility: 'Trợ năng',
+  basic: 'Cơ bản',
+  simulator: 'Giả lập',
+};
+
 let config = loadConfig();
 applyConfigFromUrlHash();
 
 let mqtt = null;
 let topics = buildTopics(config.roomId);
 let boxState = null;
-let pendingCommands = new Map(); // cmdId -> { sentAt, label }
+const pendingCommands = new Map(); // cmdId -> { sentAt, label, type }
 let dialBuffer = '';
 let dialAutoTimer = null;
 let toastTimer = null;
@@ -39,10 +50,23 @@ const elMqttDot = document.getElementById('mqttDot');
 const elMqttStatusText = document.getElementById('mqttStatusText');
 const elBoxBadge = document.getElementById('boxBadge');
 const elBoxDetail = document.getElementById('boxDetail');
+const elBoxScreenTitle = document.getElementById('boxScreenTitle');
 const elBtnPingBox = document.getElementById('btnPingBox');
+const elPairRemoteBanner = document.getElementById('pairRemoteBanner');
+const elPairBannerTitle = document.getElementById('pairBannerTitle');
+const elPairBannerDesc = document.getElementById('pairBannerDesc');
+const elBtnPairStart = document.getElementById('btnPairStart');
+const elPairCodeForm = document.getElementById('pairCodeForm');
+const elPairCodeInput = document.getElementById('pairCodeInput');
+const elBtnPairCancel = document.getElementById('btnPairCancel');
 const elVolLabel = document.getElementById('volLabel');
 const elQuickApps = document.getElementById('quickAppsStrip');
 const elFavChannels = document.getElementById('favChannelsStrip');
+const elYtPlayForm = document.getElementById('ytPlayForm');
+const elYtInput = document.getElementById('ytInput');
+const elYtAutoplayCheck = document.getElementById('ytAutoplayCheck');
+const elYtPresetsGrid = document.getElementById('ytPresetsGrid');
+const elChkChannelEnsureApp = document.getElementById('chkChannelEnsureApp');
 const elDialDigits = document.getElementById('dialDigits');
 const elLogBox = document.getElementById('logBox');
 const elTopicSummary = document.getElementById('topicSummary');
@@ -60,7 +84,10 @@ const elCustomBrokerFields = document.getElementById('customBrokerFields');
 const elCfgBrokerUrl = document.getElementById('cfgBrokerUrl');
 const elCfgUsername = document.getElementById('cfgUsername');
 const elCfgPassword = document.getElementById('cfgPassword');
+const elCfgChannelConfirmOk = document.getElementById('cfgChannelConfirmOk');
 const elChannelEditorList = document.getElementById('channelEditorList');
+const elYtEditorList = document.getElementById('ytEditorList');
+const elCfgShareIncludePw = document.getElementById('cfgShareIncludePassword');
 
 function applyConfigFromUrlHash() {
   const hash = window.location.hash || '';
@@ -72,6 +99,10 @@ function applyConfigFromUrlHash() {
   saveConfig(config);
   history.replaceState(null, '', window.location.pathname + window.location.search);
   setTimeout(() => showToast(`Đã nhập cấu hình: ${config.deviceName}`), 350);
+}
+
+function hasValidPin(pin = config.pin) {
+  return String(pin ?? '').trim().length >= MIN_PIN_LENGTH;
 }
 
 function vibrate(ms = 16) {
@@ -88,11 +119,20 @@ function showToast(msg) {
   elToast.textContent = msg;
   elToast.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => elToast.classList.remove('show'), 2200);
+  toastTimer = setTimeout(() => elToast.classList.remove('show'), 2400);
 }
 
 function formatTime(date = new Date()) {
   return date.toTimeString().slice(0, 8);
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
 }
 
 function appendLog(type, summary, adbLine = '') {
@@ -107,13 +147,6 @@ function appendLog(type, summary, adbLine = '') {
   while (elLogBox.children.length > 60) {
     elLogBox.removeChild(elLogBox.lastChild);
   }
-}
-
-function escapeHtml(str) {
-  return String(str)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;');
 }
 
 function updateSimulatorLink() {
@@ -144,6 +177,22 @@ function renderQuickApps() {
   }
 }
 
+function sendChannelCommand(number, name = '') {
+  const cleanNum = String(number || '').trim();
+  if (!cleanNum) return false;
+  const label = name ? `Chuyển kênh ${name} (${cleanNum})` : `Chuyển tới kênh ${cleanNum}`;
+  return sendCommand(
+    {
+      type: 'CHANNEL',
+      number: cleanNum,
+      ...(name ? { name } : {}),
+      ensureApp: Boolean(config.channelEnsureApp),
+      confirmOk: Boolean(config.channelConfirmOk),
+    },
+    label
+  );
+}
+
 function renderFavChannels() {
   elFavChannels.innerHTML = '';
   for (const ch of config.channels) {
@@ -152,16 +201,85 @@ function renderFavChannels() {
     btn.innerHTML = `<span>${escapeHtml(ch.name)}</span><span class="ch-num">${escapeHtml(ch.number)}</span>`;
     btn.addEventListener('click', () => {
       vibrate(18);
-      sendCommand(
-        {
-          type: 'CHANNEL',
-          number: String(ch.number),
-          name: ch.name,
-        },
-        `Chuyển kênh ${ch.name} (${ch.number})`
-      );
+      sendChannelCommand(ch.number, ch.name);
     });
     elFavChannels.appendChild(btn);
+  }
+}
+
+function renderYouTubePresets() {
+  elYtPresetsGrid.innerHTML = '';
+  const presets = Array.isArray(config.youtubePresets) ? config.youtubePresets : DEFAULT_YOUTUBE_PRESETS;
+  if (!presets.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hint';
+    empty.style.gridColumn = '1 / -1';
+    empty.textContent = 'Chưa có nút YouTube yêu thích. Mở Cài đặt để thêm nút bấm nhanh.';
+    elYtPresetsGrid.appendChild(empty);
+    return;
+  }
+
+  for (const preset of presets) {
+    const mode = preset.mode === 'browse' ? 'browse' : 'autoplay';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'r-btn yt-preset-btn';
+    btn.innerHTML =
+      `<span class="yt-preset-name">${escapeHtml(preset.name)}</span>` +
+      `<span class="yt-preset-mode${mode === 'browse' ? ' is-browse' : ''}">${
+        mode === 'browse' ? 'Mở tìm kiếm' : 'Phát thẳng'
+      }</span>`;
+    btn.addEventListener('click', () => {
+      const norm = normalizeYouTubeInput(preset.input);
+      if (!norm.ok) {
+        showToast(norm.error || 'Preset YouTube không hợp lệ');
+        return;
+      }
+      vibrate(20);
+      const ok = sendCommand(
+        {
+          type: 'YOUTUBE',
+          input: norm.normalized,
+          mode,
+          title: preset.name,
+        },
+        `YouTube: ${preset.name}`
+      );
+      if (ok) {
+        showToast(`Đang mở YouTube: ${preset.name}`);
+      }
+    });
+    elYtPresetsGrid.appendChild(btn);
+  }
+}
+
+function renderPairingBanner() {
+  const showBanner = Boolean(
+    boxState?.online &&
+      boxState.pairingState &&
+      boxState.pairingState !== 'paired' &&
+      boxState.pairingState !== 'unavailable'
+  );
+
+  if (!showBanner) {
+    elPairRemoteBanner.style.display = 'none';
+    elPairCodeForm.style.display = 'none';
+    elPairCodeInput.value = '';
+    return;
+  }
+
+  elPairRemoteBanner.style.display = 'flex';
+  if (boxState.pairingState === 'awaiting_code') {
+    elPairBannerTitle.textContent = 'Nhập mã 6 ký tự trên màn hình TV';
+    elPairBannerDesc.textContent = 'Kiểm tra màn hình TV đang hiện mã hex (VD: A1B2C3) rồi nhập vào ô dưới.';
+    elBtnPairStart.style.display = 'none';
+    elPairCodeForm.style.display = 'flex';
+  } else {
+    elPairBannerTitle.textContent = 'Chưa ghép Remote v2 (Bất tử sau mất điện)';
+    elPairBannerDesc.textContent = 'Ghép 1 lần qua mã 6 ký tự trên TV để điều khiển ổn định không cần ADB.';
+    elBtnPairStart.style.display = 'inline-flex';
+    elPairCodeForm.style.display = 'none';
+    elPairCodeInput.value = '';
   }
 }
 
@@ -170,7 +288,10 @@ function renderBoxState() {
     elBoxBadge.className = 'badge badge-wait';
     elBoxBadge.textContent = 'Chờ Box...';
     elBoxDetail.textContent = 'Chưa thấy Box online trong phòng này';
+    elBoxScreenTitle.textContent = '';
+    elBoxScreenTitle.style.display = 'none';
     elVolLabel.textContent = 'VOL';
+    renderPairingBanner();
     return;
   }
 
@@ -178,6 +299,9 @@ function renderBoxState() {
     elBoxBadge.className = 'badge badge-offline';
     elBoxBadge.textContent = 'Box Offline';
     elBoxDetail.textContent = 'Box đang mất mạng hoặc chưa bật Bridge';
+    elBoxScreenTitle.textContent = '';
+    elBoxScreenTitle.style.display = 'none';
+    renderPairingBanner();
     return;
   }
 
@@ -186,7 +310,11 @@ function renderBoxState() {
 
   const parts = [];
   if (boxState.currentApp) parts.push(boxState.currentApp);
-  if (boxState.channelName || boxState.channelNumber) {
+  const onTv360 =
+    !boxState.currentApp ||
+    /tv360/i.test(boxState.currentApp) ||
+    /tv360/i.test(boxState.currentPackage || '');
+  if (onTv360 && (boxState.channelName || boxState.channelNumber)) {
     parts.push(
       boxState.channelName
         ? `Kênh ${boxState.channelNumber || ''} ${boxState.channelName}`.trim()
@@ -197,9 +325,22 @@ function renderBoxState() {
     elVolLabel.textContent = boxState.muted ? 'MUTE' : `V${boxState.volume}`;
     parts.push(boxState.muted ? 'Tắt tiếng' : `Âm lượng ${boxState.volume}%`);
   }
-  if (boxState.engine) parts.push(`[${boxState.engine}]`);
+  if (boxState.engine) {
+    parts.push(`[${ENGINE_LABELS[boxState.engine] || boxState.engine}]`);
+  }
 
   elBoxDetail.textContent = parts.join(' · ') || 'Sẵn sàng nhận lệnh';
+
+  const screenTitle = typeof boxState.screenTitle === 'string' ? boxState.screenTitle.trim() : '';
+  if (screenTitle) {
+    elBoxScreenTitle.textContent = `📺 Đang hiện: ${screenTitle}`;
+    elBoxScreenTitle.style.display = 'block';
+  } else {
+    elBoxScreenTitle.textContent = '';
+    elBoxScreenTitle.style.display = 'none';
+  }
+
+  renderPairingBanner();
 }
 
 function setMqttUiStatus(status) {
@@ -276,7 +417,12 @@ function connectMqtt() {
         pendingCommands.delete(data.id);
         elBtnPingBox.textContent = `${rtt}ms`;
         if (data.ok) {
-          appendLog('ok', `✓ Box đã thực thi: ${pending.label} (${rtt}ms)`);
+          const detailSuffix = data.detail ? ` — ${data.detail}` : '';
+          appendLog('ok', `✓ Box đã thực thi: ${pending.label} (${rtt}ms)${detailSuffix}`);
+          if (pending.type === 'PAIR_TV_FINISH') {
+            elPairCodeInput.value = '';
+            showToast('Ghép Remote v2 thành công!');
+          }
         } else {
           appendLog('err', `✗ Box từ chối: ${data.error || 'Sai mã PIN'}`);
           showToast(data.error || 'Box từ chối lệnh (kiểm tra Mã PIN)');
@@ -293,15 +439,40 @@ function connectMqtt() {
 }
 
 function sendCommand(body, label, options = {}) {
-  if (!mqtt || !mqtt.connected) {
-    showToast('Chưa kết nối được MQTT Cloud...');
+  const cleanPin = String(config.pin ?? '').trim();
+  if (cleanPin.length < MIN_PIN_LENGTH) {
+    showToast(`Mã PIN phải có ít nhất ${MIN_PIN_LENGTH} ký tự — hãy đặt PIN trong Cài đặt`);
+    if (!elModal.classList.contains('open')) {
+      openSettings();
+      elCfgPin.focus();
+    }
     return false;
   }
 
-  const payload = createCommandPayload(body, config.pin);
+  if (!mqtt || !mqtt.connected) {
+    if (!options.silentToast) {
+      showToast('Chưa kết nối được MQTT Cloud...');
+    }
+    return false;
+  }
+
+  const normalizedBody = { ...body };
+  if (normalizedBody.type === 'CHANNEL') {
+    normalizedBody.ensureApp = Boolean(normalizedBody.ensureApp);
+    normalizedBody.confirmOk = Boolean(normalizedBody.confirmOk);
+  } else if (normalizedBody.type === 'TEXT') {
+    normalizedBody.submit = normalizedBody.submit !== false;
+  }
+
+  const payload = createCommandPayload(normalizedBody, config.roomId, cleanPin);
+  if (!payload.sig) {
+    showToast('Không thể ký gói lệnh (kiểm tra lại Mã PIN)');
+    return false;
+  }
+
   const ok = mqtt.publish(topics.cmd, payload, { qos: 0, retain: false });
   if (ok) {
-    pendingCommands.set(payload.id, { sentAt: Date.now(), label });
+    pendingCommands.set(payload.id, { sentAt: Date.now(), label, type: payload.type });
     // Dọn map chống rò rỉ bộ nhớ nếu Box offline không ACK
     if (pendingCommands.size > 40) {
       const firstKey = pendingCommands.keys().next().value;
@@ -380,8 +551,73 @@ function bindRemoteButtons() {
   }
 }
 
+// Ghép nối Android TV Remote v2 từ điện thoại
+function bindPairingBanner() {
+  elBtnPairStart.addEventListener('click', () => {
+    vibrate(18);
+    sendCommand({ type: 'PAIR_TV_START' }, 'Bắt đầu ghép Remote v2');
+  });
+
+  elPairCodeForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const code = elPairCodeInput.value.trim().toUpperCase();
+    if (!/^[0-9A-F]{6}$/.test(code)) {
+      showToast('Mã ghép đôi phải gồm đúng 6 ký tự hex (0-9, A-F)');
+      elPairCodeInput.focus();
+      return;
+    }
+    vibrate(20);
+    sendCommand({ type: 'PAIR_TV_FINISH', code }, `Xác nhận mã ghép Remote v2 (${code})`);
+  });
+
+  elBtnPairCancel.addEventListener('click', () => {
+    vibrate(14);
+    elPairCodeInput.value = '';
+    sendCommand({ type: 'PAIR_TV_CANCEL' }, 'Hủy ghép Remote v2');
+  });
+}
+
+// Tab YouTube 1 chạm
+function bindYouTube() {
+  elYtPlayForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const norm = normalizeYouTubeInput(elYtInput.value);
+    if (!norm.ok) {
+      vibrate(10);
+      showToast(norm.error || 'Vui lòng nhập link YouTube hoặc từ khóa hợp lệ');
+      elYtInput.focus();
+      return;
+    }
+
+    const mode = elYtAutoplayCheck.checked ? 'autoplay' : 'browse';
+    vibrate(20);
+    const body = {
+      type: 'YOUTUBE',
+      input: norm.normalized,
+      mode,
+    };
+    if (norm.kind === 'search') {
+      body.title = norm.normalized;
+    }
+    const ok = sendCommand(
+      body,
+      `YouTube (${mode === 'autoplay' ? 'phát thẳng' : 'tìm kiếm'}): ${norm.normalized}`
+    );
+    if (ok) {
+      elYtInput.value = '';
+      showToast(mode === 'autoplay' ? 'Đang gửi lệnh phát thẳng YouTube...' : 'Đang mở trang tìm kiếm YouTube...');
+    }
+  });
+}
+
 // Bàn phím số 0-9 chọn kênh
 function bindNumpad() {
+  elChkChannelEnsureApp.checked = config.channelEnsureApp !== false;
+  elChkChannelEnsureApp.addEventListener('change', () => {
+    config.channelEnsureApp = elChkChannelEnsureApp.checked;
+    saveConfig(config);
+  });
+
   const updatePreview = () => {
     elDialDigits.textContent = dialBuffer || '---';
   };
@@ -392,7 +628,7 @@ function bindNumpad() {
     const num = dialBuffer;
     dialBuffer = '';
     updatePreview();
-    sendCommand({ type: 'CHANNEL', number: num }, `Chuyển tới kênh ${num}`);
+    sendChannelCommand(num);
   };
 
   document.querySelectorAll('[data-digit]').forEach((btn) => {
@@ -402,7 +638,6 @@ function bindNumpad() {
       if (dialBuffer.length >= 4) dialBuffer = '';
       dialBuffer += digit;
       updatePreview();
-      // Cũng gửi luôn hoặc chờ 1.6s tự vào kênh (tiện cho cả TV360 bấm số trực tiếp)
       clearTimeout(dialAutoTimer);
       dialAutoTimer = setTimeout(commitDial, 1600);
     });
@@ -428,7 +663,11 @@ function bindTabs() {
   tabBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
-      tabBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      tabBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
       panels.forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
     });
   });
@@ -470,21 +709,51 @@ function syncBrokerPresetUi() {
   }
 }
 
+function appendChannelEditorRow(ch = { name: '', number: '' }) {
+  const row = document.createElement('div');
+  row.className = 'channel-editor-row';
+  row.innerHTML = `
+    <input type="text" class="ch-edit-name" value="${escapeHtml(ch.name)}" placeholder="Tên kênh (VD: VTV1)" />
+    <input type="text" class="ch-edit-num" value="${escapeHtml(ch.number)}" inputmode="numeric" placeholder="Số" />
+    <button type="button" class="btn-danger-sm" title="Xóa">×</button>
+  `;
+  row.querySelector('.btn-danger-sm').addEventListener('click', () => {
+    row.remove();
+  });
+  elChannelEditorList.appendChild(row);
+}
+
 function renderChannelEditor(channels) {
   elChannelEditorList.innerHTML = '';
-  channels.forEach((ch, idx) => {
-    const row = document.createElement('div');
-    row.className = 'channel-editor-row';
-    row.innerHTML = `
-      <input type="text" class="ch-edit-name" value="${escapeHtml(ch.name)}" placeholder="Tên kênh (VD: VTV1)" />
-      <input type="text" class="ch-edit-num" value="${escapeHtml(ch.number)}" inputmode="numeric" placeholder="Số" />
+  channels.forEach((ch) => appendChannelEditorRow(ch));
+}
+
+function appendYtEditorRow(preset = { name: '', input: '', mode: 'autoplay' }) {
+  const mode = preset.mode === 'browse' ? 'browse' : 'autoplay';
+  const row = document.createElement('div');
+  row.className = 'yt-editor-row';
+  row.innerHTML = `
+    <div class="yt-editor-top">
+      <input type="text" class="yt-edit-name" value="${escapeHtml(preset.name)}" placeholder="Tên nút (VD: VTV24 Live)" />
       <button type="button" class="btn-danger-sm" title="Xóa">×</button>
-    `;
-    row.querySelector('.btn-danger-sm').addEventListener('click', () => {
-      row.remove();
-    });
-    elChannelEditorList.appendChild(row);
+    </div>
+    <div class="yt-editor-bottom">
+      <input type="text" class="yt-edit-input" value="${escapeHtml(preset.input)}" placeholder="Link YouTube hoặc từ khóa" />
+      <select class="yt-edit-mode" aria-label="Chế độ phát YouTube">
+        <option value="autoplay"${mode === 'autoplay' ? ' selected' : ''}>Phát thẳng</option>
+        <option value="browse"${mode === 'browse' ? ' selected' : ''}>Mở tìm kiếm</option>
+      </select>
+    </div>
+  `;
+  row.querySelector('.btn-danger-sm').addEventListener('click', () => {
+    row.remove();
   });
+  elYtEditorList.appendChild(row);
+}
+
+function renderYtEditor(presets) {
+  elYtEditorList.innerHTML = '';
+  presets.forEach((preset) => appendYtEditorRow(preset));
 }
 
 function openSettings() {
@@ -495,8 +764,11 @@ function openSettings() {
   elCfgBrokerUrl.value = config.brokerUrl;
   elCfgUsername.value = config.username || '';
   elCfgPassword.value = config.password || '';
+  elCfgChannelConfirmOk.checked = Boolean(config.channelConfirmOk);
+  elCfgShareIncludePw.checked = false;
   syncBrokerPresetUi();
   renderChannelEditor(config.channels);
+  renderYtEditor(Array.isArray(config.youtubePresets) ? config.youtubePresets : DEFAULT_YOUTUBE_PRESETS);
   elModal.classList.add('open');
 }
 
@@ -504,13 +776,19 @@ function closeSettings() {
   elModal.classList.remove('open');
 }
 
-function copyShareLink() {
-  const encoded = encodeShareConfig(config);
+function copyShareLink(includeBrokerPassword = false) {
+  const encoded = encodeShareConfig(config, { includeBrokerPassword });
   const url = `${window.location.origin}${window.location.pathname}#cfg=${encoded}`;
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard
       .writeText(url)
-      .then(() => showToast('Đã sao chép link chia sẻ cấu hình!'))
+      .then(() =>
+        showToast(
+          includeBrokerPassword
+            ? 'Đã sao chép link chia sẻ (có kèm mật khẩu Broker)!'
+            : 'Đã sao chép link chia sẻ cấu hình!'
+        )
+      )
       .catch(() => prompt('Sao chép link này gửi cho người nhà:', url));
   } else {
     prompt('Sao chép link này gửi cho người nhà:', url);
@@ -523,8 +801,10 @@ function bindSettings() {
   document.getElementById('btnOpenSettings').addEventListener('click', openSettings);
   document.getElementById('btnCloseSettings').addEventListener('click', closeSettings);
   document.getElementById('btnCancelSettings').addEventListener('click', closeSettings);
-  document.getElementById('btnShareQuick').addEventListener('click', copyShareLink);
-  document.getElementById('btnCopyShareLink').addEventListener('click', copyShareLink);
+  document.getElementById('btnShareQuick').addEventListener('click', () => copyShareLink(false));
+  document.getElementById('btnCopyShareLink').addEventListener('click', () => {
+    copyShareLink(Boolean(elCfgShareIncludePw.checked));
+  });
 
   elModal.addEventListener('click', (e) => {
     if (e.target === elModal) closeSettings();
@@ -541,18 +821,21 @@ function bindSettings() {
   });
 
   document.getElementById('btnAddChannel').addEventListener('click', () => {
-    const row = document.createElement('div');
-    row.className = 'channel-editor-row';
-    row.innerHTML = `
-      <input type="text" class="ch-edit-name" placeholder="Tên kênh (VD: VTV6)" />
-      <input type="text" class="ch-edit-num" inputmode="numeric" placeholder="Số" />
-      <button type="button" class="btn-danger-sm" title="Xóa">×</button>
-    `;
-    row.querySelector('.btn-danger-sm').addEventListener('click', () => row.remove());
-    elChannelEditorList.appendChild(row);
+    appendChannelEditorRow({ name: '', number: '' });
+  });
+
+  document.getElementById('btnAddYtPreset').addEventListener('click', () => {
+    appendYtEditorRow({ name: '', input: '', mode: 'autoplay' });
   });
 
   document.getElementById('btnSaveSettings').addEventListener('click', () => {
+    const pin = elCfgPin.value.trim();
+    if (pin.length < MIN_PIN_LENGTH) {
+      showToast(`Mã PIN bảo mật phải có ít nhất ${MIN_PIN_LENGTH} ký tự!`);
+      elCfgPin.focus();
+      return;
+    }
+
     const presetId = elCfgBrokerPreset.value;
     const preset = BROKER_PRESETS.find((p) => p.id === presetId);
     const brokerUrl =
@@ -570,20 +853,42 @@ function bindSettings() {
       if (name && number) editedChannels.push({ name, number });
     });
 
+    const editedYtPresets = [];
+    const ytRows = elYtEditorList.querySelectorAll('.yt-editor-row');
+    for (const row of ytRows) {
+      const name = row.querySelector('.yt-edit-name').value.trim();
+      const rawInput = row.querySelector('.yt-edit-input').value.trim();
+      const mode = row.querySelector('.yt-edit-mode').value === 'browse' ? 'browse' : 'autoplay';
+      if (!name && !rawInput) continue;
+      if (!name || !rawInput) {
+        showToast('Mỗi nút YouTube yêu thích cần có đủ Tên nút và Link/Từ khóa');
+        return;
+      }
+      const norm = normalizeYouTubeInput(rawInput);
+      if (!norm.ok) {
+        showToast(`Nút "${name}": ${norm.error}`);
+        return;
+      }
+      editedYtPresets.push({ name, input: norm.normalized, mode });
+    }
+
     config = {
       ...config,
       deviceName: elCfgDeviceName.value.trim() || 'Box Viettel TV360',
       roomId: sanitizeRoomId(elCfgRoomId.value),
-      pin: elCfgPin.value.trim(),
+      pin,
       brokerPreset: presetId,
       brokerUrl,
       username: presetId === 'custom' ? elCfgUsername.value.trim() : '',
       password: presetId === 'custom' ? elCfgPassword.value : '',
+      channelConfirmOk: Boolean(elCfgChannelConfirmOk.checked),
       channels: editedChannels.length ? editedChannels : config.channels,
+      youtubePresets: editedYtPresets,
     };
 
     saveConfig(config);
     renderFavChannels();
+    renderYouTubePresets();
     closeSettings();
     connectMqtt();
     showToast('Đã lưu cài đặt & kết nối lại MQTT!');
@@ -603,9 +908,22 @@ function bindSettings() {
 // Khởi chạy ứng dụng
 renderQuickApps();
 renderFavChannels();
+renderYouTubePresets();
 bindRemoteButtons();
+bindPairingBanner();
+bindYouTube();
 bindNumpad();
 bindTabs();
 bindTextInput();
 bindSettings();
 connectMqtt();
+
+if (!hasValidPin()) {
+  setTimeout(() => {
+    if (!elModal.classList.contains('open')) {
+      showToast(`Mã PIN hiện tại dưới ${MIN_PIN_LENGTH} ký tự — vui lòng đặt PIN mới`);
+      openSettings();
+      elCfgPin.focus();
+    }
+  }, 400);
+}

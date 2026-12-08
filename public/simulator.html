@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Box Viettel TV360 Giả lập (MQTT Bridge Test)</title>
+  <title>Box Viettel TV360 Giả lập v2 (MQTT Bridge Test)</title>
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="stylesheet" href="./css/styles.css" />
 </head>
@@ -13,7 +13,7 @@
       <div class="brand">
         <div class="brand-logo">BOX</div>
         <div class="brand-meta">
-          <h1 class="brand-title">Viettel TV360 Box — Giả lập Bridge (MQTT)</h1>
+          <h1 class="brand-title">Viettel TV360 Box — Giả lập Bridge v2 (MQTT)</h1>
           <div class="status-pill">
             <span class="dot connecting" id="simDot"></span>
             <span id="simStatus">Đang kết nối MQTT Cloud...</span>
@@ -34,11 +34,21 @@
         <div class="tv-grid" id="tvGrid"></div>
 
         <div class="tv-osd">
-          <div id="tvLastAction">Chờ lệnh từ điện thoại qua MQTT Cloud...</div>
+          <div>
+            <div id="tvLastAction">Chờ lệnh từ điện thoại qua MQTT Cloud...</div>
+            <div style="font-size:11.5px; color:#94a3b8; margin-top:2px;" id="tvScreenTitle">📺 Đang hiện: VTV1 HD</div>
+          </div>
           <div class="vol-meter">
             <span id="tvVolText">🔊 60%</span>
             <div class="vol-track"><div class="vol-fill" id="tvVolFill" style="width:60%"></div></div>
           </div>
+        </div>
+      </div>
+      <div class="tv-pair-overlay" id="tvPairOverlay">
+        <div class="tv-pair-card">
+          <div class="tv-pair-title">Mã ghép nối Android TV Remote v2</div>
+          <div class="tv-pair-code" id="tvPairCode">A1B2C3</div>
+          <div class="hint">Nhập đúng 6 ký tự trên vào Web Remote để hoàn tất ghép đôi</div>
         </div>
       </div>
       <div class="tv-sleep-overlay" id="tvSleepOverlay">Màn hình đang ngủ (Standby) — Bấm Nguồn hoặc Mở màn trên Remote</div>
@@ -47,11 +57,16 @@
     <!-- Config info & ADB Console -->
     <section class="deck">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-        <div style="font-size:12.5px; color:#cbd5e1;">
-          <b>Phòng:</b> <code id="simRoomLabel">...</code> ·
-          <b>Mã PIN:</b> <code id="simPinLabel">...</code>
+        <div class="sim-meta-row">
+          <span><b>Phòng:</b> <code id="simRoomLabel">...</code></span>
+          <span><b>Mã PIN:</b> <code id="simPinLabel">...</code></span>
+          <span><b>Remote v2:</b> <code id="simPairLabel">unpaired</code></span>
+          <span><b>Phiên bản:</b> <code>v2.0.0</code></span>
         </div>
-        <span class="hint">Tắt tab này sẽ kích hoạt LWT báo Box Offline ngay lập tức</span>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <button type="button" class="btn-secondary" id="btnResetPair" style="height:30px; font-size:11.5px;">Reset ghép đôi</button>
+          <span class="hint">Tắt tab này sẽ kích hoạt LWT báo Box Offline ngay lập tức</span>
+        </div>
       </div>
       <div class="log-box" id="simLogBox" style="max-height:240px;"></div>
     </section>
