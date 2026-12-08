@@ -5,7 +5,8 @@ import android.content.Context
 import android.content.Intent
 
 /**
- * Tự động khởi động lại TV360 Bridge khi Box Viettel bật nguồn hoặc có điện trở lại
+ * Tự động khởi động lại TV360 Bridge khi Box Viettel bật nguồn hoặc có điện trở lại.
+ * Sử dụng Device Protected Storage qua BridgeConfig.load(context) nên an toàn khi Direct Boot.
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
@@ -16,7 +17,11 @@ class BootReceiver : BroadcastReceiver() {
         ) {
             val cfg = BridgeConfig.load(context)
             if (cfg.autoStart) {
-                BridgeForegroundService.start(context)
+                try {
+                    BridgeForegroundService.start(context)
+                } catch (e: Throwable) {
+                    BridgeStateStore.log("Direct Boot: chưa thể khởi chạy dịch vụ nền (${e.message ?: "chờ mở khóa"})")
+                }
             }
         }
     }

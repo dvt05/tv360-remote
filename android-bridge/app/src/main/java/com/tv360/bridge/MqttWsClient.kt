@@ -10,6 +10,7 @@ import okio.ByteString.Companion.toByteString
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,18 +36,82 @@ class MqttWsClient(
     private val onConnected: () -> Unit,
     private val onMessage: (topic: String, payload: String) -> Unit
 ) {
+    internal enum class FrameParseState {
+        INCOMPLETE,
+        MALFORMED,
+        READY
+    }
+
+    internal data class FrameHeaderCheck(
+        val state: FrameParseState,
+        val payloadOffset: Int = 0,
+        val remainingLength: Int = 0
+    )
+
+    companion object {
+        const val MAX_PACKET_BODY_BYTES = 1_048_576
+
+        internal fun inspectPacketHeader(buffer: ByteArray): FrameHeaderCheck {
+            if (buffer.size < 2) return FrameHeaderCheck(FrameParseState.INCOMPLETE)
+            var multiplier = 1
+            var remainingLength = 0
+            var idx = 1
+            var complete = false
+
+            while (idx < buffer.size && idx <= 4) {
+                val byteVal = buffer[idx].toInt() and 0xff
+                remainingLength += (byteVal and 0x7f) * multiplier
+                idx += 1
+                if ((byteVal and 0x80) == 0) {
+                    complete = true
+                    break
+                }
+                multiplier *= 128
+            }
+
+            if (!complete) {
+                return if (idx > 4 || remainingLength > MAX_PACKET_BODY_BYTES) {
+                    FrameHeaderCheck(FrameParseState.MALFORMED)
+                } else {
+                    FrameHeaderCheck(FrameParseState.INCOMPLETE)
+                }
+            }
+            if (remainingLength > MAX_PACKET_BODY_BYTES) {
+                return FrameHeaderCheck(FrameParseState.MALFORMED)
+            }
+            if (buffer.size < idx + remainingLength) {
+                return FrameHeaderCheck(
+                    state = FrameParseState.INCOMPLETE,
+                    payloadOffset = idx,
+                    remainingLength = remainingLength
+                )
+            }
+            return FrameHeaderCheck(
+                state = FrameParseState.READY,
+                payloadOffset = idx,
+                remainingLength = remainingLength
+            )
+        }
+    }
+
     private val okHttp = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS) // Bắt buộc 0 cho WebSocket chạy dài hạn
         .retryOnConnectionFailure(true)
         .build()
 
-    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    @Volatile
+    private var schedulerThread: Thread? = null
+
+    private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "tv360-mqtt-ws").also { schedulerThread = it }
+    }
     private val subscriptions = ConcurrentHashMap<String, Int>()
     private val packetIdCounter = AtomicInteger(1)
     private val manuallyClosed = AtomicBoolean(false)
     private val isConnected = AtomicBoolean(false)
 
+    @Volatile
     private var webSocket: WebSocket? = null
     private var rxBuffer = ByteArray(0)
     private var pingFuture: ScheduledFuture<*>? = null
@@ -56,7 +121,7 @@ class MqttWsClient(
 
     fun connect() {
         manuallyClosed.set(false)
-        scheduler.execute {
+        runOnScheduler {
             cancelTimers()
             openSocketInternal()
         }
@@ -64,8 +129,8 @@ class MqttWsClient(
 
     fun triggerReconnectNow() {
         if (manuallyClosed.get()) return
-        scheduler.execute {
-            if (isConnected.get()) return@execute
+        runOnScheduler {
+            if (isConnected.get()) return@runOnScheduler
             reconnectFuture?.cancel(false)
             reconnectFuture = null
             reconnectAttempt = 0
@@ -75,7 +140,7 @@ class MqttWsClient(
 
     fun subscribe(topic: String, qos: Int = 0) {
         subscriptions[topic] = qos
-        scheduler.execute {
+        runOnScheduler {
             if (isConnected.get()) {
                 sendSubscribeInternal(topic, qos)
             }
@@ -99,28 +164,70 @@ class MqttWsClient(
     fun disconnect() {
         manuallyClosed.set(true)
         isConnected.set(false)
-        scheduler.execute {
-            cancelTimers()
-            try {
-                webSocket?.send(byteArrayOf(0xe0.toByte(), 0x00).toByteString())
-                webSocket?.close(1000, "Client closed")
-            } catch (_: Throwable) {
-            }
-            webSocket = null
-            onStatusChange(false, "Đã ngắt kết nối MQTT")
-        }
+        submitDisconnectTask()
     }
 
     fun shutdown() {
-        disconnect()
-        scheduler.shutdownNow()
+        manuallyClosed.set(true)
+        isConnected.set(false)
+        if (Thread.currentThread() === schedulerThread) {
+            performDisconnectCleanup()
+            scheduler.shutdown()
+        } else {
+            submitDisconnectTask()
+            scheduler.shutdown()
+            try {
+                if (!scheduler.awaitTermination(300, TimeUnit.MILLISECONDS)) {
+                    scheduler.shutdownNow()
+                }
+            } catch (_: InterruptedException) {
+                scheduler.shutdownNow()
+                Thread.currentThread().interrupt()
+            }
+        }
         okHttp.dispatcher.executorService.shutdown()
         okHttp.connectionPool.evictAll()
     }
 
+    private fun runOnScheduler(block: () -> Unit) {
+        if (scheduler.isShutdown) return
+        try {
+            scheduler.execute(block)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun submitDisconnectTask(): Future<*>? {
+        if (scheduler.isShutdown || Thread.currentThread() === schedulerThread) {
+            performDisconnectCleanup()
+            return null
+        }
+        return try {
+            scheduler.submit {
+                performDisconnectCleanup()
+            }
+        } catch (_: Throwable) {
+            performDisconnectCleanup()
+            null
+        }
+    }
+
+    private fun performDisconnectCleanup() {
+        cancelTimers()
+        val ws = webSocket
+        webSocket = null
+        if (ws != null) {
+            try {
+                ws.send(byteArrayOf(0xe0.toByte(), 0x00).toByteString())
+                ws.close(1000, "Client closed")
+            } catch (_: Throwable) {
+            }
+        }
+        onStatusChange(false, "Đã ngắt kết nối MQTT")
+    }
+
     private fun nextPacketId(): Int {
-        val next = packetIdCounter.updateAndGet { if (it >= 65535) 1 else it + 1 }
-        return next
+        return packetIdCounter.updateAndGet { if (it >= 65535) 1 else it + 1 }
     }
 
     private fun openSocketInternal() {
@@ -146,30 +253,30 @@ class MqttWsClient(
 
         webSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                scheduler.execute {
-                    if (webSocket !== ws) return@execute
+                runOnScheduler {
+                    if (manuallyClosed.get() || webSocket !== ws) return@runOnScheduler
                     sendConnectInternal()
                 }
             }
 
             override fun onMessage(ws: WebSocket, bytes: ByteString) {
                 val arr = bytes.toByteArray()
-                scheduler.execute {
-                    if (webSocket !== ws) return@execute
+                runOnScheduler {
+                    if (manuallyClosed.get() || webSocket !== ws) return@runOnScheduler
                     onBytesInternal(arr)
                 }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                scheduler.execute {
-                    if (webSocket !== ws) return@execute
+                runOnScheduler {
+                    if (webSocket !== ws) return@runOnScheduler
                     handleDisconnectInternal("Lỗi mạng MQTT: ${t.message ?: "mất kết nối"}")
                 }
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                scheduler.execute {
-                    if (webSocket !== ws) return@execute
+                runOnScheduler {
+                    if (webSocket !== ws) return@runOnScheduler
                     handleDisconnectInternal("MQTT đóng kết nối ($code)")
                 }
             }
@@ -188,13 +295,16 @@ class MqttWsClient(
     }
 
     private fun scheduleReconnectInternal() {
-        if (manuallyClosed.get() || reconnectFuture != null) return
+        if (manuallyClosed.get() || reconnectFuture != null || scheduler.isShutdown) return
         val delayMs = min(2000.0 * 1.6.pow(reconnectAttempt.toDouble()), 20_000.0).toLong()
         reconnectAttempt += 1
-        reconnectFuture = scheduler.schedule({
-            reconnectFuture = null
-            openSocketInternal()
-        }, delayMs, TimeUnit.MILLISECONDS)
+        try {
+            reconnectFuture = scheduler.schedule({
+                reconnectFuture = null
+                openSocketInternal()
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun cancelPingTimers() {
@@ -254,18 +364,25 @@ class MqttWsClient(
 
     private fun startKeepAliveInternal() {
         cancelPingTimers()
+        if (scheduler.isShutdown) return
         val periodSec = maxOf(8L, (keepAliveSec * 3L) / 4L)
-        pingFuture = scheduler.scheduleWithFixedDelay({
-            if (!isConnected.get()) return@scheduleWithFixedDelay
-            sendRaw(byteArrayOf(0xc0.toByte(), 0x00)) // PINGREQ
-            pongTimeoutFuture?.cancel(false)
-            pongTimeoutFuture = scheduler.schedule({
+        try {
+            pingFuture = scheduler.scheduleWithFixedDelay({
+                if (!isConnected.get() || scheduler.isShutdown) return@scheduleWithFixedDelay
+                sendRaw(byteArrayOf(0xc0.toByte(), 0x00)) // PINGREQ
+                pongTimeoutFuture?.cancel(false)
                 try {
-                    webSocket?.cancel()
+                    pongTimeoutFuture = scheduler.schedule({
+                        try {
+                            webSocket?.cancel()
+                        } catch (_: Throwable) {
+                        }
+                    }, 9, TimeUnit.SECONDS)
                 } catch (_: Throwable) {
                 }
-            }, 9, TimeUnit.SECONDS)
-        }, periodSec, periodSec, TimeUnit.SECONDS)
+            }, periodSec, periodSec, TimeUnit.SECONDS)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun sendSubscribeInternal(topic: String, qos: Int) {
@@ -281,29 +398,24 @@ class MqttWsClient(
         rxBuffer += chunk
         while (rxBuffer.size >= 2) {
             val header = rxBuffer[0].toInt() and 0xff
-            var multiplier = 1
-            var remainingLength = 0
-            var idx = 1
-            var complete = false
-
-            while (idx < rxBuffer.size && idx <= 4) {
-                val byteVal = rxBuffer[idx].toInt() and 0xff
-                remainingLength += (byteVal and 0x7f) * multiplier
-                idx += 1
-                if ((byteVal and 0x80) == 0) {
-                    complete = true
-                    break
+            val check = inspectPacketHeader(rxBuffer)
+            when (check.state) {
+                FrameParseState.INCOMPLETE -> break
+                FrameParseState.MALFORMED -> {
+                    rxBuffer = ByteArray(0)
+                    try {
+                        webSocket?.cancel()
+                    } catch (_: Throwable) {
+                    }
+                    return
                 }
-                multiplier *= 128
+                FrameParseState.READY -> {
+                    val totalLen = check.payloadOffset + check.remainingLength
+                    val body = rxBuffer.copyOfRange(check.payloadOffset, totalLen)
+                    rxBuffer = rxBuffer.copyOfRange(totalLen, rxBuffer.size)
+                    handlePacketInternal(header, body)
+                }
             }
-
-            if (!complete) break
-            val totalLen = idx + remainingLength
-            if (rxBuffer.size < totalLen) break
-
-            val body = rxBuffer.copyOfRange(idx, totalLen)
-            rxBuffer = rxBuffer.copyOfRange(totalLen, rxBuffer.size)
-            handlePacketInternal(header, body)
         }
     }
 
