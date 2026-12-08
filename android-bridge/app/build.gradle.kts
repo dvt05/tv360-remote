@@ -11,13 +11,34 @@ android {
         applicationId = "com.tv360.bridge"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
+    }
+
+    val keystoreFile = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+    val keystorePassword = System.getenv("KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    val keyAliasEnv = System.getenv("KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    val keyPasswordEnv = System.getenv("KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+
+    if (keystoreFile != null && keystorePassword != null && keyAliasEnv != null && keyPasswordEnv != null) {
+        val resolvedStore = file(keystoreFile).let { appLocal ->
+            if (appLocal.exists()) appLocal
+            else rootProject.file(keystoreFile).takeIf { it.exists() } ?: appLocal
+        }
+        signingConfigs {
+            create("release") {
+                storeFile = resolvedStore
+                storePassword = keystorePassword
+                keyAlias = keyAliasEnv
+                keyPassword = keyPasswordEnv
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -55,4 +76,8 @@ dependencies {
     implementation("dev.mobile:dadb:1.2.7") {
         exclude(group = "org.graalvm.buildtools")
     }
+    implementation("com.google.zxing:core:3.5.3")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
