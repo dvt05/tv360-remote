@@ -675,6 +675,71 @@ class TvCertStoreTest {
         }
     }
 
+    @Test
+    fun abortingInFlightRemoteHandshakeForPairingDoesNotTriggerUnpair() {
+        val clientStore = TvCertStore(tempFolder.newFolder("abort-remote-client"))
+        clientStore.ensureKeyAndCert()
+        clientStore.isPaired = true
+
+        val hungRemoteServer = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val closedPairingPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+        val executor = Executors.newSingleThreadExecutor()
+        val sawUnpaired = AtomicBoolean(false)
+        val acceptedCount = AtomicInteger(0)
+        val firstAcceptedLatch = CountDownLatch(1)
+        val secondAcceptedLatch = CountDownLatch(1)
+        val heldSockets = mutableListOf<java.net.Socket>()
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { _, state, _ ->
+                if (state == PairingState.UNPAIRED) sawUnpaired.set(true)
+            },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = closedPairingPort,
+            remotePort = hungRemoteServer.localPort
+        )
+
+        try {
+            executor.submit {
+                while (!hungRemoteServer.isClosed) {
+                    try {
+                        val s = hungRemoteServer.accept()
+                        synchronized(heldSockets) { heldSockets += s }
+                        val count = acceptedCount.incrementAndGet()
+                        if (count == 1) firstAcceptedLatch.countDown()
+                        if (count >= 2) secondAcceptedLatch.countDown()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            client.start()
+            assertTrue("Remote handshake 1 did not start", firstAcceptedLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(60)
+            // Abort 1st in-flight remote startHandshake() by invoking startPairing()
+            assertTrue(client.startPairing().isFailure)
+
+            // Wait for resumed reconnect to enter 2nd in-flight remote startHandshake(), then abort again
+            assertTrue("Remote handshake 2 did not start", secondAcceptedLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(60)
+            assertTrue(client.startPairing().isFailure)
+
+            Thread.sleep(100)
+            assertFalse("Locally aborted remote handshakes must NEVER unpair", sawUnpaired.get())
+            assertTrue(clientStore.isPaired)
+            assertEquals(PairingState.PAIRED, client.pairingState)
+        } finally {
+            client.shutdown()
+            hungRemoteServer.close()
+            synchronized(heldSockets) {
+                heldSockets.forEach { runCatching { it.close() } }
+            }
+            executor.shutdownNow()
+        }
+    }
+
     private fun serveRemoteHandshakes(remoteServer: SSLServerSocket) {
         while (!remoteServer.isClosed) {
             try {

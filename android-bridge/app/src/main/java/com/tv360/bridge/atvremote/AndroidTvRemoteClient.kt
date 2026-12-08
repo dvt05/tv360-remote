@@ -54,7 +54,8 @@ class AndroidTvRemoteClient(
         val output: OutputStream,
         val clientCert: X509Certificate,
         val serverCert: X509Certificate,
-        val host: String
+        val host: String,
+        val pairingSeq: Long
     )
 
     private data class RemoteSession(
@@ -80,28 +81,20 @@ class AndroidTvRemoteClient(
     private val pairingInProgress = AtomicBoolean(false)
     private val pairingCancelled = AtomicBoolean(false)
     private val pairingAttemptSeq = AtomicLong(0L)
+    private val remoteAttemptSeq = AtomicLong(0L)
     private val connectedFlag = AtomicBoolean(false)
     private val stateRef = AtomicReference(
         if (certStore.isPaired) PairingState.PAIRED else PairingState.UNPAIRED
     )
 
+    private val pairingSockets = SocketSlot()
+    private val remoteSockets = SocketSlot()
+
     @Volatile
     private var activePairing: PairingSession? = null
 
     @Volatile
-    private var pairingConnectSocket: Socket? = null
-
-    @Volatile
-    private var pairingTlsSocket: SSLSocket? = null
-
-    @Volatile
     private var activeRemote: RemoteSession? = null
-
-    @Volatile
-    private var remoteConnectSocket: Socket? = null
-
-    @Volatile
-    private var remoteTlsSocket: SSLSocket? = null
 
     @Volatile
     private var lastGoodHost: String? = null
@@ -183,14 +176,9 @@ class AndroidTvRemoteClient(
                     port = pairingPort,
                     readTimeoutMs = PAIRING_READ_TIMEOUT_MS,
                     preferredHost = lastGoodHost,
-                    isPairing = true,
-                    expectedPairingSeq = mySeq
+                    slot = pairingSockets,
+                    isAborted = { isPairingAborted(mySeq) }
                 )
-
-                if (isPairingAborted(mySeq)) {
-                    closeQuietly(socket)
-                    return Result.failure(IOException("Phiên ghép đôi đã bị hủy"))
-                }
 
                 val serverCert = socket.session.peerCertificates.firstOrNull() as? X509Certificate
                     ?: throw IOException("TV không cung cấp chứng chỉ X.509")
@@ -219,12 +207,15 @@ class AndroidTvRemoteClient(
                     throw IOException("TV từ chối Configuration (status=${cfgAck.status})")
                 }
 
-                if (isPairingAborted(mySeq)) {
+                val session = PairingSession(socket, input, output, clientCert, serverCert, host, mySeq)
+                val promoted = pairingSockets.promoteToActive(socket, isAborted = { isPairingAborted(mySeq) }) {
+                    activePairing = session
+                }
+                if (!promoted) {
                     closeQuietly(socket)
                     return Result.failure(IOException("Phiên ghép đôi đã bị hủy"))
                 }
 
-                activePairing = PairingSession(socket, input, output, clientCert, serverCert, host)
                 lastGoodHost = host
                 val serverLabel = ack.serverName.ifBlank { host }
                 updateState(false, PairingState.AWAITING_CODE, "TV ($serverLabel) đang hiện mã 6 ký tự")
@@ -262,6 +253,10 @@ class AndroidTvRemoteClient(
             if (session == null || session.socket.isClosed || stateRef.get() != PairingState.AWAITING_CODE) {
                 return Result.failure(IllegalStateException("Chưa có phiên ghép đôi đang chờ mã"))
             }
+            val mySeq = session.pairingSeq
+            if (isPairingAborted(mySeq)) {
+                return Result.failure(IOException("Phiên ghép đôi đã bị hủy hoặc thay thế"))
+            }
 
             val secretResult = TvCertStore.computePairingSecret(
                 clientCert = session.clientCert,
@@ -284,17 +279,23 @@ class AndroidTvRemoteClient(
 
                 lastGoodHost = session.host
                 closePairingSession()
-                pairingInProgress.set(false)
-                certStore.isPaired = true
-                backoffMs = INITIAL_BACKOFF_MS
-                handshakeDropCount = 0
-                updateState(false, PairingState.PAIRED, "Đã ghép đôi — đang kết nối Remote v2...")
-                scheduleReconnect(0L)
+                val isCurrentAttempt = pairingAttemptSeq.get() == mySeq
+                if (isCurrentAttempt) {
+                    pairingInProgress.set(false)
+                    certStore.isPaired = true
+                    backoffMs = INITIAL_BACKOFF_MS
+                    handshakeDropCount = 0
+                    updateState(false, PairingState.PAIRED, "Đã ghép đôi — đang kết nối Remote v2...")
+                    scheduleReconnect(0L)
+                }
                 Result.success("Ghép đôi Android TV Remote v2 thành công")
             } catch (e: Throwable) {
                 closePairingSession()
-                pairingInProgress.set(false)
-                if (!shuttingDown.get() && !pairingCancelled.get()) {
+                val isCurrentAttempt = pairingAttemptSeq.get() == mySeq
+                if (isCurrentAttempt) {
+                    pairingInProgress.set(false)
+                }
+                if (!shuttingDown.get() && !pairingCancelled.get() && isCurrentAttempt) {
                     val fallbackState = if (certStore.isPaired) PairingState.PAIRED else PairingState.UNPAIRED
                     updateState(false, fallbackState, "Ghép đôi thất bại: ${e.message}")
                     if (certStore.isPaired) {
@@ -310,14 +311,16 @@ class AndroidTvRemoteClient(
      * Cancels any active pairing session immediately without blocking on socket reads.
      */
     fun cancelPairing() {
-        pairingAttemptSeq.incrementAndGet()
+        val mySeq = pairingAttemptSeq.incrementAndGet()
         pairingCancelled.set(true)
         closePairingSocketsQuietly()
         synchronized(pairingLock) {
             closePairingSession()
-            pairingInProgress.set(false)
+            if (pairingAttemptSeq.get() == mySeq) {
+                pairingInProgress.set(false)
+            }
         }
-        if (shuttingDown.get()) return
+        if (shuttingDown.get() || pairingAttemptSeq.get() != mySeq) return
         if (certStore.isPaired) {
             updateState(connectedFlag.get(), PairingState.PAIRED, "Đã hủy phiên ghép mới")
             scheduleReconnect(0L)
@@ -414,6 +417,7 @@ class AndroidTvRemoteClient(
         if (shuttingDown.get() || !certStore.isPaired || pairingInProgress.get() || activePairing != null) return
         if (activeRemote?.socket?.isClosed == false) return
 
+        val myRemoteSeq = remoteAttemptSeq.get()
         var session: RemoteSession? = null
         var receivedAnyValidFrame = false
         var quickRetryMs: Long? = null
@@ -425,19 +429,25 @@ class AndroidTvRemoteClient(
                 port = remotePort,
                 readTimeoutMs = PAIRING_READ_TIMEOUT_MS,
                 preferredHost = lastGoodHost,
-                isPairing = false
+                slot = remoteSockets,
+                isAborted = { isRemoteAborted(myRemoteSeq) }
             )
-            if (shuttingDown.get() || pairingInProgress.get() || activePairing != null || !certStore.isPaired) {
+            // Keep read infinite once TLS handshake completes; server pings keep the session alive.
+            socket.soTimeout = 0
+            val newSession = RemoteSession(socket, socket.inputStream, socket.outputStream, host)
+            val promoted = remoteSockets.promoteToActive(
+                socket,
+                isAborted = { isRemoteAborted(myRemoteSeq) || !certStore.isPaired }
+            ) {
+                activeRemote = newSession
+            }
+            if (!promoted) {
                 closeQuietly(socket)
                 shouldReschedule = false
                 return
             }
-            // Keep read infinite once TLS handshake completes; server pings keep the session alive.
-            socket.soTimeout = 0
+            session = newSession
             lastGoodHost = host
-            session = RemoteSession(socket, socket.inputStream, socket.outputStream, host)
-            activeRemote = session
-            remoteTlsSocket = null
 
             var sessionReady = false
             var negotiatedFeatures = REQUESTED_FEATURES
@@ -496,8 +506,8 @@ class AndroidTvRemoteClient(
                 }
             }
         } catch (sslEx: SSLException) {
-            val locallyClosed = session?.closedLocally == true
-            if (!shuttingDown.get() && !locallyClosed && !pairingInProgress.get() && activePairing == null) {
+            val locallyCancelled = (session?.closedLocally == true) || isRemoteAborted(myRemoteSeq)
+            if (!locallyCancelled) {
                 if (sslEx is SSLHandshakeException || !receivedAnyValidFrame) {
                     val outcome = handleHandshakeRejection(sslEx.message ?: "TLS handshake error")
                     quickRetryMs = outcome.first
@@ -505,31 +515,44 @@ class AndroidTvRemoteClient(
                 } else {
                     updateState(false, PairingState.PAIRED, "Mất phiên TLS Remote v2: ${sslEx.message}")
                 }
+            } else {
+                shouldReschedule = false
             }
         } catch (dropEx: TlsHandshakeDropException) {
-            if (!shuttingDown.get() && !pairingInProgress.get() && activePairing == null) {
+            val locallyCancelled = (session?.closedLocally == true) || isRemoteAborted(myRemoteSeq)
+            if (!locallyCancelled) {
                 val outcome = handleHandshakeRejection(dropEx.cause?.message ?: "TLS socket closed")
                 quickRetryMs = outcome.first
                 shouldReschedule = outcome.second
+            } else {
+                shouldReschedule = false
             }
         } catch (e: ConnectAttemptFailedException) {
-            handshakeDropCount = 0
-            if (!shuttingDown.get() && certStore.isPaired && !pairingInProgress.get() && activePairing == null) {
+            if (!isRemoteAborted(myRemoteSeq) && certStore.isPaired) {
+                handshakeDropCount = 0
                 updateState(false, PairingState.PAIRED, "Chờ cổng Remote v2 ($remotePort): ${e.message}")
+            } else {
+                shouldReschedule = false
             }
         } catch (e: IOException) {
-            val locallyClosed = session?.closedLocally == true
-            if (!shuttingDown.get() && !locallyClosed && certStore.isPaired && !pairingInProgress.get() && activePairing == null) {
+            val locallyCancelled = (session?.closedLocally == true) || isRemoteAborted(myRemoteSeq)
+            if (!locallyCancelled && certStore.isPaired) {
                 updateState(false, PairingState.PAIRED, "Ngắt kết nối Remote v2: ${e.message}")
+            } else {
+                shouldReschedule = false
             }
         } catch (e: Throwable) {
-            if (!shuttingDown.get() && certStore.isPaired && !pairingInProgress.get() && activePairing == null) {
+            if (!isRemoteAborted(myRemoteSeq) && certStore.isPaired) {
                 updateState(false, PairingState.PAIRED, "Lỗi Remote v2: ${e.message}")
+            } else {
+                shouldReschedule = false
             }
         } finally {
             closeRemoteSessionIfMatches(session)
-            connectedFlag.set(false)
-            if (shouldReschedule && !shuttingDown.get() && certStore.isPaired && !pairingInProgress.get() && activePairing == null) {
+            if (remoteAttemptSeq.get() == myRemoteSeq) {
+                connectedFlag.set(false)
+            }
+            if (shouldReschedule && !isRemoteAborted(myRemoteSeq) && certStore.isPaired) {
                 val delay = quickRetryMs ?: backoffMs.also {
                     backoffMs = min(backoffMs * 2, MAX_BACKOFF_MS)
                 }
@@ -581,10 +604,7 @@ class AndroidTvRemoteClient(
                 ProtoWire.writeFramed(current.output, payload)
                 Result.success(Unit)
             } catch (e: IOException) {
-                closeQuietly(current.socket)
-                if (activeRemote === current) {
-                    activeRemote = null
-                }
+                closeRemoteSessionIfMatches(current)
                 connectedFlag.set(false)
                 Result.failure(e)
             }
@@ -600,38 +620,28 @@ class AndroidTvRemoteClient(
         port: Int,
         readTimeoutMs: Int,
         preferredHost: String?,
-        isPairing: Boolean,
-        expectedPairingSeq: Long = 0L
+        slot: SocketSlot,
+        isAborted: () -> Boolean
     ): Pair<SSLSocket, String> {
         val hosts = discoverCandidateHosts(preferredHost)
         var lastConnectError: IOException? = null
 
         for (host in hosts) {
-            if (isConnectAborted(isPairing, expectedPairingSeq)) {
+            val rawSocket = Socket()
+            if (!slot.publishConnectSocket(rawSocket, isAborted)) {
+                closeQuietly(rawSocket)
                 throw IOException("Đã hủy kết nối")
             }
-            val rawSocket = Socket()
-            if (isPairing) pairingConnectSocket = rawSocket else remoteConnectSocket = rawSocket
             try {
                 rawSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
             } catch (io: IOException) {
+                slot.clearConnectSocket(rawSocket)
                 closeQuietly(rawSocket)
                 lastConnectError = io
                 continue
-            } finally {
-                if (isPairing && pairingConnectSocket === rawSocket) {
-                    pairingConnectSocket = null
-                } else if (!isPairing && remoteConnectSocket === rawSocket) {
-                    remoteConnectSocket = null
-                }
             }
 
-            if (isConnectAborted(isPairing, expectedPairingSeq)) {
-                closeQuietly(rawSocket)
-                throw IOException("Đã hủy kết nối")
-            }
-
-            // TCP connected on `host:port` — upgrade to TLS and expose sslSocket before blocking in handshake.
+            // TCP connected on `host:port` — atomically promote connectSocket -> tlsSocket before handshake.
             val sslSocket = (sslContext.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
                 useClientMode = true
                 soTimeout = readTimeoutMs
@@ -640,24 +650,28 @@ class AndroidTvRemoteClient(
                     enabledProtocols = allowedProtocols.toTypedArray()
                 }
             }
-            if (isPairing) pairingTlsSocket = sslSocket else remoteTlsSocket = sslSocket
+            if (!slot.promoteToTls(rawSocket, sslSocket, isAborted)) {
+                slot.clearConnectSocket(rawSocket)
+                closeQuietly(sslSocket)
+                throw IOException("Đã hủy kết nối")
+            }
             try {
                 sslSocket.startHandshake()
                 return sslSocket to host
             } catch (sslEx: SSLException) {
-                clearTrackedTlsSocket(isPairing, sslSocket)
+                slot.clearTlsSocket(sslSocket)
                 closeQuietly(sslSocket)
                 throw sslEx
             } catch (timeoutEx: SocketTimeoutException) {
-                clearTrackedTlsSocket(isPairing, sslSocket)
+                slot.clearTlsSocket(sslSocket)
                 closeQuietly(sslSocket)
                 throw timeoutEx
             } catch (ioEx: IOException) {
-                clearTrackedTlsSocket(isPairing, sslSocket)
+                slot.clearTlsSocket(sslSocket)
                 closeQuietly(sslSocket)
                 throw TlsHandshakeDropException(ioEx)
             } catch (t: Throwable) {
-                clearTrackedTlsSocket(isPairing, sslSocket)
+                slot.clearTlsSocket(sslSocket)
                 closeQuietly(sslSocket)
                 throw t
             }
@@ -672,25 +686,13 @@ class AndroidTvRemoteClient(
     private fun isPairingAborted(expectedPairingSeq: Long): Boolean =
         shuttingDown.get() || pairingCancelled.get() || pairingAttemptSeq.get() != expectedPairingSeq
 
-    private fun isConnectAborted(isPairing: Boolean, expectedPairingSeq: Long): Boolean =
-        if (isPairing) {
-            isPairingAborted(expectedPairingSeq)
-        } else {
-            shuttingDown.get() || pairingInProgress.get() || activePairing != null
-        }
-
-    private fun clearTrackedTlsSocket(isPairing: Boolean, sslSocket: SSLSocket) {
-        if (isPairing && pairingTlsSocket === sslSocket) {
-            pairingTlsSocket = null
-        } else if (!isPairing && remoteTlsSocket === sslSocket) {
-            remoteTlsSocket = null
-        }
-    }
+    private fun isRemoteAborted(expectedRemoteSeq: Long): Boolean =
+        shuttingDown.get() || pairingInProgress.get() || activePairing != null || remoteAttemptSeq.get() != expectedRemoteSeq
 
     private fun closePairingSocketsQuietly() {
-        closeQuietly(pairingConnectSocket)
-        closeQuietly(pairingTlsSocket)
-        closeQuietly(activePairing?.socket)
+        pairingSockets.drainAll {
+            activePairing = null
+        }.forEach(::closeQuietly)
     }
 
     private fun readPoloFrame(input: InputStream): PoloOuter {
@@ -700,38 +702,90 @@ class AndroidTvRemoteClient(
     }
 
     private fun closePairingSession() {
-        val session = activePairing
-        val rawTls = pairingTlsSocket
-        activePairing = null
-        pairingTlsSocket = null
-        closeQuietly(pairingConnectSocket)
-        pairingConnectSocket = null
-        closeQuietly(session?.socket)
-        if (rawTls !== session?.socket) {
-            closeQuietly(rawTls)
-        }
+        closePairingSocketsQuietly()
     }
 
     private fun closeRemoteSession() {
-        val session = activeRemote
-        val rawTls = remoteTlsSocket
-        activeRemote = null
-        remoteTlsSocket = null
-        session?.closedLocally = true
-        closeQuietly(remoteConnectSocket)
-        remoteConnectSocket = null
-        closeQuietly(session?.socket)
-        if (rawTls !== session?.socket) {
-            closeQuietly(rawTls)
-        }
+        remoteAttemptSeq.incrementAndGet()
+        remoteSockets.drainAll {
+            activeRemote?.closedLocally = true
+            activeRemote = null
+        }.forEach(::closeQuietly)
     }
 
     private fun closeRemoteSessionIfMatches(session: RemoteSession?) {
         if (session == null) return
         session.closedLocally = true
+        remoteSockets.clearActive(session.socket) {
+            if (activeRemote === session) {
+                activeRemote = null
+            }
+        }
         closeQuietly(session.socket)
-        if (activeRemote === session) {
-            activeRemote = null
+    }
+
+    private class SocketSlot {
+        private val lock = Any()
+        private var connectSocket: Socket? = null
+        private var tlsSocket: SSLSocket? = null
+        private var activeSocket: Socket? = null
+
+        fun publishConnectSocket(socket: Socket, isAborted: () -> Boolean): Boolean = synchronized(lock) {
+            if (isAborted()) return false
+            connectSocket = socket
+            true
+        }
+
+        fun clearConnectSocket(socket: Socket) = synchronized(lock) {
+            if (connectSocket === socket) {
+                connectSocket = null
+            }
+        }
+
+        fun promoteToTls(rawSocket: Socket, sslSocket: SSLSocket, isAborted: () -> Boolean): Boolean = synchronized(lock) {
+            if (isAborted()) return false
+            // Publish tlsSocket before clearing connectSocket so drainAll() never misses the transition.
+            tlsSocket = sslSocket
+            if (connectSocket === rawSocket) {
+                connectSocket = null
+            }
+            true
+        }
+
+        fun clearTlsSocket(sslSocket: SSLSocket) = synchronized(lock) {
+            if (tlsSocket === sslSocket) {
+                tlsSocket = null
+            }
+        }
+
+        fun promoteToActive(
+            sslSocket: SSLSocket,
+            isAborted: () -> Boolean,
+            onPromoted: () -> Unit
+        ): Boolean = synchronized(lock) {
+            if (isAborted()) return false
+            activeSocket = sslSocket
+            if (tlsSocket === sslSocket) {
+                tlsSocket = null
+            }
+            onPromoted()
+            true
+        }
+
+        fun clearActive(socket: Socket, onCleared: () -> Unit) = synchronized(lock) {
+            if (activeSocket === socket) {
+                activeSocket = null
+            }
+            onCleared()
+        }
+
+        fun drainAll(onDrain: () -> Unit): List<Socket> = synchronized(lock) {
+            onDrain()
+            val drained = ArrayList<Socket>(3)
+            connectSocket?.let { drained += it; connectSocket = null }
+            tlsSocket?.let { drained += it; tlsSocket = null }
+            activeSocket?.let { drained += it; activeSocket = null }
+            drained
         }
     }
 
