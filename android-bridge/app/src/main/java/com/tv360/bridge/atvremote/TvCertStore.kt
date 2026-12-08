@@ -31,7 +31,10 @@ import javax.net.ssl.X509TrustManager
  * Pure-JVM store for Android TV Remote v2 RSA-2048 keypair, self-signed X.509v3 certificate,
  * pairing status flag, mutual-TLS [SSLContext], and Polo pairing secret verification.
  */
-class TvCertStore(private val certDir: File) {
+class TvCertStore(
+    private val certDir: File,
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
+) {
 
     private val keyFile = File(certDir, "atv_client.key")
     private val certFile = File(certDir, "atv_client.crt")
@@ -106,7 +109,7 @@ class TvCertStore(private val certDir: File) {
             val privateKey = KeyFactory.getInstance("RSA").generatePrivate(PKCS8EncodedKeySpec(keyBytes))
             val cert = CertificateFactory.getInstance("X.509")
                 .generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
-            cert.checkValidity()
+            // Skip clock-based checkValidity() so pre-NTP/wrong-RTC boots never destroy stored identity.
             cert.verify(cert.publicKey)
             val privRsa = privateKey as? RSAPrivateCrtKey ?: return null
             val pubRsa = cert.publicKey as? RSAPublicKey ?: return null
@@ -127,10 +130,10 @@ class TvCertStore(private val certDir: File) {
     }
 
     private fun buildSelfSignedX509V3(keyPair: KeyPair): X509Certificate {
-        val nowMs = System.currentTimeMillis()
-        val notBefore = Date(nowMs - ONE_DAY_MS)
+        val nowMs = clockMs()
+        val notBefore = Date(minOf(nowMs - ONE_DAY_MS, JAN_1_2020_UTC_MS))
         val notAfter = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US).apply {
-            timeInMillis = nowMs
+            timeInMillis = maxOf(nowMs, JAN_1_2026_UTC_MS)
             add(Calendar.YEAR, 20)
         }.time
 
@@ -287,6 +290,8 @@ class TvCertStore(private val certDir: File) {
 
     companion object {
         private const val ONE_DAY_MS = 86_400_000L
+        private const val JAN_1_2020_UTC_MS = 1_577_836_800_000L // 2020-01-01T00:00:00Z
+        private const val JAN_1_2026_UTC_MS = 1_767_225_600_000L // 2026-01-01T00:00:00Z
         private val HEX_6_REGEX = Regex("^[0-9A-Fa-f]{6}$")
 
         /**

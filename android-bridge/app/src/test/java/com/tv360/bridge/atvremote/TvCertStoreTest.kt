@@ -11,17 +11,20 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.math.BigInteger
 import java.net.InetAddress
+import java.net.ServerSocket
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -353,24 +356,9 @@ class TvCertStoreTest {
         val serverStore = TvCertStore(tempFolder.newFolder("reject-server"))
         clientStore.ensureKeyAndCert()
         clientStore.isPaired = true
-        val (serverPriv, serverCert) = serverStore.ensureKeyAndCert()
 
-        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-            load(null, null)
-            setKeyEntry("srv", serverPriv, charArrayOf(), arrayOf(serverCert))
-        }
-        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-            init(ks, charArrayOf())
-        }
-        val rejectingTrust = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                throw CertificateException("Client cert revoked on TV")
-            }
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        }
-        val rejectingCtx = SSLContext.getInstance("TLSv1.2").apply {
-            init(kmf.keyManagers, arrayOf<TrustManager>(rejectingTrust), SecureRandom())
+        val rejectingCtx = buildServerSslContext(serverStore) { _, _ ->
+            throw CertificateException("Client cert revoked on TV")
         }
 
         val remoteServer = (rejectingCtx.serverSocketFactory
@@ -411,6 +399,322 @@ class TvCertStoreTest {
             client.shutdown()
             remoteServer.close()
             executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun pairedCertSurvivesPreNtpPastAndFutureClocksWithoutOverwrite() {
+        val certDir = tempFolder.newFolder("rtc-certs")
+        val time2026Ms = 1_767_225_600_000L // 2026-01-01T00:00:00Z
+        val time1970Ms = 0L // Pre-NTP boot RTC loss
+        val time2099Ms = 4_070_908_800_000L // 2099-01-01T00:00:00Z
+
+        val initialStore = TvCertStore(certDir, clockMs = { time2026Ms })
+        val (origPriv, origCert) = initialStore.ensureKeyAndCert()
+        initialStore.isPaired = true
+
+        // Pre-NTP 1970 clock must preserve exact paired key + cert without overwriting
+        val preNtpStore = TvCertStore(certDir, clockMs = { time1970Ms })
+        val (preNtpPriv, preNtpCert) = preNtpStore.ensureKeyAndCert()
+        assertArrayEquals(origPriv.encoded, preNtpPriv.encoded)
+        assertArrayEquals(origCert.encoded, preNtpCert.encoded)
+
+        // Far-future 2099 clock when paired must also preserve exact paired key + cert
+        val futureStore = TvCertStore(certDir, clockMs = { time2099Ms })
+        val (futurePriv, futureCert) = futureStore.ensureKeyAndCert()
+        assertArrayEquals(origPriv.encoded, futurePriv.encoded)
+        assertArrayEquals(origCert.encoded, futureCert.encoded)
+
+        // Even when generated at 1970-01-01 pre-NTP, cert must be valid both in 1970 and 2026
+        val boot1970Dir = tempFolder.newFolder("boot-1970")
+        val boot1970Store = TvCertStore(boot1970Dir, clockMs = { time1970Ms })
+        val (_, boot1970Cert) = boot1970Store.ensureKeyAndCert()
+        boot1970Cert.checkValidity(Date(time1970Ms))
+        boot1970Cert.checkValidity(Date(time2026Ms))
+    }
+
+    @Test
+    fun failedRePairingWhenAlreadyPairedResumesRemoteReconnect() {
+        val clientStore = TvCertStore(tempFolder.newFolder("repair-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("repair-server"))
+        clientStore.ensureKeyAndCert()
+        clientStore.isPaired = true
+        val serverCtx = serverStore.createSslContext()
+
+        val remoteServer = (serverCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+        }
+        // Closed port for unreachable pairing test
+        val closedPort = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+
+        val executor = Executors.newSingleThreadExecutor()
+        val connectedCount = AtomicInteger(0)
+        val firstConnectLatch = CountDownLatch(1)
+        val reconnectedLatch = CountDownLatch(1)
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { connected, state, _ ->
+                if (connected && state == PairingState.PAIRED) {
+                    val count = connectedCount.incrementAndGet()
+                    if (count == 1) firstConnectLatch.countDown()
+                    if (count >= 2) reconnectedLatch.countDown()
+                }
+            },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = closedPort,
+            remotePort = remoteServer.localPort
+        )
+
+        try {
+            executor.submit { serveRemoteHandshakes(remoteServer) }
+
+            client.start()
+            assertTrue("Initial remote connection failed", firstConnectLatch.await(5, TimeUnit.SECONDS))
+
+            // Failed re-pairing (unreachable pairing port) must resume port 6466 connection automatically
+            val pairFail = client.startPairing()
+            assertTrue(pairFail.isFailure)
+            assertTrue(clientStore.isPaired)
+            assertEquals(PairingState.PAIRED, client.pairingState)
+            assertTrue(
+                "Expected automatic reconnect to port 6466 after failed re-pair",
+                reconnectedLatch.await(5, TimeUnit.SECONDS)
+            )
+            assertTrue(client.isConnected)
+        } finally {
+            client.shutdown()
+            remoteServer.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun failedFinishRePairingWhenAlreadyPairedResumesRemoteReconnect() {
+        val clientStore = TvCertStore(tempFolder.newFolder("finish-repair-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("finish-repair-server"))
+        val (_, clientCert) = clientStore.ensureKeyAndCert()
+        val (_, serverCert) = serverStore.ensureKeyAndCert()
+        clientStore.isPaired = true
+        val serverCtx = serverStore.createSslContext()
+
+        val pairingServer = (serverCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = false
+        }
+        val remoteServer = (serverCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+        }
+
+        val executor = Executors.newFixedThreadPool(2)
+        val connectedCount = AtomicInteger(0)
+        val firstConnectLatch = CountDownLatch(1)
+        val reconnectedLatch = CountDownLatch(1)
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { connected, state, _ ->
+                if (connected && state == PairingState.PAIRED) {
+                    val count = connectedCount.incrementAndGet()
+                    if (count == 1) firstConnectLatch.countDown()
+                    if (count >= 2) reconnectedLatch.countDown()
+                }
+            },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = pairingServer.localPort,
+            remotePort = remoteServer.localPort
+        )
+
+        try {
+            executor.submit { serveRemoteHandshakes(remoteServer) }
+            executor.submit {
+                try {
+                    (pairingServer.accept() as SSLSocket).use { sock ->
+                        sock.startHandshake()
+                        ProtoWire.readFramed(sock.inputStream) // PairingRequest
+                        ProtoWire.writeFramed(sock.outputStream, encodeOuter(11, encodeStrField(1, "TV360")))
+                        ProtoWire.readFramed(sock.inputStream) // Options
+                        ProtoWire.writeFramed(sock.outputStream, encodeOuter(20, encodeVarintField(3, 2)))
+                        ProtoWire.readFramed(sock.inputStream) // Configuration
+                        ProtoWire.writeFramed(sock.outputStream, encodeOuter(31, ByteArray(0)))
+                        ProtoWire.readFramed(sock.inputStream) // Secret
+                        // Reject secret with STATUS_BAD_SECRET = 402
+                        ProtoWire.writeFramed(
+                            sock.outputStream,
+                            encodeVarintField(1, 2) + encodeVarintField(2, POLO_STATUS_BAD_SECRET)
+                        )
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            client.start()
+            assertTrue("Initial remote connection failed", firstConnectLatch.await(5, TimeUnit.SECONDS))
+
+            assertTrue(client.startPairing().isSuccess)
+            val pin = computeExpectedHexPin(clientCert, serverCert, byteArrayOf(0x12, 0x34))
+            val finishFail = client.finishPairing(pin)
+            assertTrue(finishFail.isFailure)
+            assertTrue(clientStore.isPaired)
+            assertEquals(PairingState.PAIRED, client.pairingState)
+            assertTrue(
+                "Expected automatic reconnect to port 6466 after failed finishPairing",
+                reconnectedLatch.await(5, TimeUnit.SECONDS)
+            )
+            assertTrue(client.isConnected)
+        } finally {
+            client.shutdown()
+            pairingServer.close()
+            remoteServer.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun singleTransientHandshakeFailureDoesNotUnpairAndRecovers() {
+        val clientStore = TvCertStore(tempFolder.newFolder("transient-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("transient-server"))
+        clientStore.ensureKeyAndCert()
+        clientStore.isPaired = true
+
+        val attemptCounter = AtomicInteger(0)
+        val transientCtx = buildServerSslContext(serverStore) { _, _ ->
+            if (attemptCounter.incrementAndGet() == 1) {
+                throw CertificateException("Transient Conscrypt startup error")
+            }
+        }
+
+        val remoteServer = (transientCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        val connectedLatch = CountDownLatch(1)
+        val sawUnpaired = AtomicBoolean(false)
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { connected, state, _ ->
+                if (state == PairingState.UNPAIRED) sawUnpaired.set(true)
+                if (connected && state == PairingState.PAIRED) connectedLatch.countDown()
+            },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = remoteServer.localPort,
+            remotePort = remoteServer.localPort
+        )
+
+        try {
+            executor.submit { serveRemoteHandshakes(remoteServer) }
+
+            client.start()
+            assertTrue(
+                "Expected client to recover from single transient handshake failure without unpairing",
+                connectedLatch.await(5, TimeUnit.SECONDS)
+            )
+            assertFalse("Single transient failure must NOT unpair", sawUnpaired.get())
+            assertTrue(clientStore.isPaired)
+            assertTrue(client.isConnected)
+            assertTrue(attemptCounter.get() >= 2)
+        } finally {
+            client.shutdown()
+            remoteServer.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun cancelPairingUnblocksHungTlsHandshakeImmediately() {
+        val clientStore = TvCertStore(tempFolder.newFolder("hung-client"))
+        val hungTcpServer = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val executor = Executors.newFixedThreadPool(2)
+        val acceptedLatch = CountDownLatch(1)
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { _, _, _ -> },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = hungTcpServer.localPort,
+            remotePort = hungTcpServer.localPort
+        )
+
+        try {
+            val serverSocketHolder = AtomicReference<java.net.Socket?>()
+            executor.submit {
+                try {
+                    val accepted = hungTcpServer.accept()
+                    serverSocketHolder.set(accepted)
+                    acceptedLatch.countDown()
+                    Thread.sleep(10_000)
+                } catch (_: Throwable) {
+                }
+            }
+
+            val startPairingFuture = executor.submit<Result<String>> { client.startPairing() }
+            assertTrue("Server did not accept connection", acceptedLatch.await(5, TimeUnit.SECONDS))
+            // Brief yield so client advances from TCP connect into SSLSocket.startHandshake()
+            Thread.sleep(80)
+
+            val cancelStartNs = System.nanoTime()
+            client.cancelPairing()
+            val cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNs)
+
+            assertTrue("cancelPairing blocked too long ($cancelElapsedMs ms)", cancelElapsedMs < 1_000)
+            val pairResult = startPairingFuture.get(2, TimeUnit.SECONDS)
+            assertTrue(pairResult.isFailure)
+            serverSocketHolder.get()?.close()
+        } finally {
+            client.shutdown()
+            hungTcpServer.close()
+            executor.shutdownNow()
+        }
+    }
+
+    private fun serveRemoteHandshakes(remoteServer: SSLServerSocket) {
+        while (!remoteServer.isClosed) {
+            try {
+                (remoteServer.accept() as SSLSocket).use { sock ->
+                    sock.startHandshake()
+                    ProtoWire.writeFramed(sock.outputStream, encodeBytesField(1, encodeVarintField(1, 0x263)))
+                    ProtoWire.decodeRemoteMessage(ProtoWire.readFramed(sock.inputStream)!!)
+                    ProtoWire.writeFramed(sock.outputStream, encodeBytesField(2, encodeVarintField(1, 0x263)))
+                    ProtoWire.decodeRemoteMessage(ProtoWire.readFramed(sock.inputStream)!!)
+                    while (ProtoWire.readFramed(sock.inputStream) != null) {
+                        // keep session open until client closes
+                    }
+                }
+            } catch (_: Throwable) {
+                // Server closed or transient client handshake rejection
+            }
+        }
+    }
+
+    private fun buildServerSslContext(
+        serverStore: TvCertStore,
+        onClientCert: (Array<out X509Certificate>?, String?) -> Unit
+    ): SSLContext {
+        val (serverPriv, serverCert) = serverStore.ensureKeyAndCert()
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setKeyEntry("srv", serverPriv, charArrayOf(), arrayOf(serverCert))
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(ks, charArrayOf())
+        }
+        val trust = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                onClientCert(chain, authType)
+            }
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        return SSLContext.getInstance("TLSv1.2").apply {
+            init(kmf.keyManagers, arrayOf<TrustManager>(trust), SecureRandom())
         }
     }
 
