@@ -3,6 +3,7 @@ package com.tv360.bridge.atvremote
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -378,7 +379,9 @@ class TvCertStoreTest {
             onTvPowerChanged = {},
             onVolumeChanged = { _, _, _ -> },
             pairingPort = remoteServer.localPort,
-            remotePort = remoteServer.localPort
+            remotePort = remoteServer.localPort,
+            postPairingConnectDelayMs = 100L,
+            handshakeDropRetryMs = 150L
         )
 
         try {
@@ -606,7 +609,9 @@ class TvCertStoreTest {
             onTvPowerChanged = {},
             onVolumeChanged = { _, _, _ -> },
             pairingPort = remoteServer.localPort,
-            remotePort = remoteServer.localPort
+            remotePort = remoteServer.localPort,
+            postPairingConnectDelayMs = 100L,
+            handshakeDropRetryMs = 150L
         )
 
         try {
@@ -848,6 +853,137 @@ class TvCertStoreTest {
             synchronized(heldPairingSockets) {
                 heldPairingSockets.forEach { runCatching { it.close() } }
             }
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun selfSignedCertIncludesBasicConstraintsAndSanExtensions() {
+        val store = TvCertStore(tempFolder.newFolder("ext-check"))
+        val (_, cert) = store.ensureKeyAndCert()
+
+        // BasicConstraints cA=TRUE, pathLenConstraint=0 => X509Certificate.getBasicConstraints() == 0
+        assertEquals(0, cert.basicConstraints)
+
+        // SubjectAlternativeName includes dNSName (tag 2) = "tv360-bridge"
+        val sans = cert.subjectAlternativeNames
+        assertNotNull("Expected SubjectAlternativeName extension", sans)
+        assertTrue(
+            "Expected dNSName=tv360-bridge in SANs, got $sans",
+            sans.any { entry -> entry.size >= 2 && entry[0] == 2 && entry[1] == "tv360-bridge" }
+        )
+    }
+
+    @Test
+    fun clientPresentsCertificateWhenServerAdvertisesNonMatchingIssuers() {
+        val clientStore = TvCertStore(tempFolder.newFolder("issuer-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("issuer-server"))
+        val unrelatedIssuerStore = TvCertStore(
+            certDir = tempFolder.newFolder("issuer-unrelated"),
+            subjectCn = "Google Android TV Remote CA"
+        )
+        val (_, clientCert) = clientStore.ensureKeyAndCert()
+        val (serverPriv, serverCert) = serverStore.ensureKeyAndCert()
+        val (_, unrelatedCert) = unrelatedIssuerStore.ensureKeyAndCert()
+
+        val receivedClientCert = AtomicReference<X509Certificate?>()
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setKeyEntry("srv", serverPriv, charArrayOf(), arrayOf(serverCert))
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(ks, charArrayOf())
+        }
+        val strictIssuerTrust = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                require(!chain.isNullOrEmpty()) { "Empty client certificate chain" }
+                receivedClientCert.set(chain[0])
+            }
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+            // Advertise a non-empty, unrelated issuer list just like Android TV port 6466 does.
+            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf(unrelatedCert)
+        }
+        val serverCtx = SSLContext.getInstance("TLSv1.2").apply {
+            init(kmf.keyManagers, arrayOf<TrustManager>(strictIssuerTrust), SecureRandom())
+        }
+
+        val serverSocket = (serverCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val serverFuture = executor.submit<ByteArray> {
+                (serverSocket.accept() as SSLSocket).use { s ->
+                    s.startHandshake()
+                    s.session.peerCertificates[0].encoded
+                }
+            }
+            val clientCtx = clientStore.createSslContext()
+            (clientCtx.socketFactory.createSocket("127.0.0.1", serverSocket.localPort) as SSLSocket).use { c ->
+                c.startHandshake()
+            }
+            val peerEncoded = serverFuture.get(5, TimeUnit.SECONDS)
+            assertArrayEquals(clientCert.encoded, peerEncoded)
+            assertNotNull(receivedClientCert.get())
+            assertArrayEquals(clientCert.encoded, receivedClientCert.get()!!.encoded)
+        } finally {
+            serverSocket.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun twoTransientHandshakeFailuresRecoverWithoutUnpairing() {
+        val clientStore = TvCertStore(tempFolder.newFolder("two-transient-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("two-transient-server"))
+        clientStore.ensureKeyAndCert()
+        clientStore.isPaired = true
+
+        val attemptCounter = AtomicInteger(0)
+        val transientCtx = buildServerSslContext(serverStore) { _, _ ->
+            if (attemptCounter.incrementAndGet() <= 2) {
+                throw CertificateException("Post-pairing TV truststore still reloading")
+            }
+        }
+
+        val remoteServer = (transientCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        val connectedLatch = CountDownLatch(1)
+        val sawUnpaired = AtomicBoolean(false)
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { connected, state, _ ->
+                if (state == PairingState.UNPAIRED) sawUnpaired.set(true)
+                if (connected && state == PairingState.PAIRED) connectedLatch.countDown()
+            },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = remoteServer.localPort,
+            remotePort = remoteServer.localPort,
+            postPairingConnectDelayMs = 100L,
+            handshakeDropRetryMs = 150L
+        )
+
+        try {
+            executor.submit { serveRemoteHandshakes(remoteServer) }
+
+            client.start()
+            assertTrue(
+                "Expected client to survive 2 transient post-pairing handshake drops",
+                connectedLatch.await(5, TimeUnit.SECONDS)
+            )
+            assertFalse("Two transient failures must NOT unpair", sawUnpaired.get())
+            assertTrue(clientStore.isPaired)
+            assertTrue(client.isConnected)
+            assertTrue(attemptCounter.get() >= 3)
+        } finally {
+            client.shutdown()
+            remoteServer.close()
             executor.shutdownNow()
         }
     }

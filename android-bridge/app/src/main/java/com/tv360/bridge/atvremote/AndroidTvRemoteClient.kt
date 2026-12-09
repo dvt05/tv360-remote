@@ -45,7 +45,9 @@ class AndroidTvRemoteClient(
     private val onTvPowerChanged: (Boolean) -> Unit,
     private val onVolumeChanged: (level: Int, max: Int, muted: Boolean) -> Unit,
     private val pairingPort: Int = PAIRING_PORT,
-    private val remotePort: Int = REMOTE_PORT
+    private val remotePort: Int = REMOTE_PORT,
+    private val postPairingConnectDelayMs: Long = POST_PAIRING_CONNECT_DELAY_MS,
+    private val handshakeDropRetryMs: Long = HANDSHAKE_DROP_RETRY_MS
 ) {
 
     private data class PairingSession(
@@ -307,7 +309,7 @@ class AndroidTvRemoteClient(
                 handshakeDropCount = 0
                 if (!isPairingAborted(mySeq)) {
                     updateState(false, PairingState.PAIRED, "Đã ghép đôi — đang kết nối Remote v2...")
-                    scheduleReconnect(0L)
+                    scheduleReconnect(postPairingConnectDelayMs)
                 }
                 Result.success("Ghép đôi Android TV Remote v2 thành công")
             } catch (e: Throwable) {
@@ -529,7 +531,8 @@ class AndroidTvRemoteClient(
             val locallyCancelled = (session?.closedLocally == true) || isRemoteAborted(myRemoteSeq)
             if (!locallyCancelled) {
                 if (sslEx is SSLHandshakeException || !receivedAnyValidFrame) {
-                    val outcome = handleHandshakeRejection(sslEx.message ?: "TLS handshake error")
+                    val reason = "${sslEx.javaClass.simpleName}: ${sslEx.message ?: "TLS handshake error"}"
+                    val outcome = handleHandshakeRejection(reason)
                     quickRetryMs = outcome.first
                     shouldReschedule = outcome.second
                 } else {
@@ -541,7 +544,8 @@ class AndroidTvRemoteClient(
         } catch (dropEx: TlsHandshakeDropException) {
             val locallyCancelled = (session?.closedLocally == true) || isRemoteAborted(myRemoteSeq)
             if (!locallyCancelled) {
-                val outcome = handleHandshakeRejection(dropEx.cause?.message ?: "TLS socket closed")
+                val reason = "${dropEx.cause?.javaClass?.simpleName ?: "IOException"}: ${dropEx.cause?.message ?: "TLS socket closed"}"
+                val outcome = handleHandshakeRejection(reason)
                 quickRetryMs = outcome.first
                 shouldReschedule = outcome.second
             } else {
@@ -582,13 +586,14 @@ class AndroidTvRemoteClient(
     }
 
     /**
-     * Requires 2 consecutive handshake failures before clearing `isPaired`, protecting remote boxes
-     * from transient Conscrypt socket/TLS errors during TV service startup.
+     * Requires [MAX_HANDSHAKE_DROPS_BEFORE_UNPAIR] consecutive handshake failures before clearing `isPaired`,
+     * protecting remote boxes from transient Conscrypt socket/TLS errors during post-pairing truststore
+     * reload or TV service startup.
      * Returns `(quickRetryDelayMs, shouldReschedule)`.
      */
     private fun handleHandshakeRejection(reason: String): Pair<Long?, Boolean> {
         handshakeDropCount += 1
-        if (handshakeDropCount >= 2) {
+        if (handshakeDropCount >= MAX_HANDSHAKE_DROPS_BEFORE_UNPAIR) {
             certStore.isPaired = false
             connectedFlag.set(false)
             handshakeDropCount = 0
@@ -599,8 +604,12 @@ class AndroidTvRemoteClient(
             )
             return null to false
         }
-        updateState(false, PairingState.PAIRED, "Đang xác minh lại chứng chỉ TLS Remote v2...")
-        return HANDSHAKE_DROP_RETRY_MS to true
+        updateState(
+            false,
+            PairingState.PAIRED,
+            "Đang xác minh lại chứng chỉ TLS Remote v2 ($handshakeDropCount/$MAX_HANDSHAKE_DROPS_BEFORE_UNPAIR)..."
+        )
+        return handshakeDropRetryMs to true
     }
 
     private fun sendRemotePayload(payload: ByteArray): Result<Unit> {
@@ -863,7 +872,9 @@ class AndroidTvRemoteClient(
         private const val CONNECT_TIMEOUT_MS = 2_500
         private const val PAIRING_READ_TIMEOUT_MS = 10_000
         private const val INITIAL_BACKOFF_MS = 2_000L
-        private const val HANDSHAKE_DROP_RETRY_MS = 250L
+        private const val POST_PAIRING_CONNECT_DELAY_MS = 1_200L
+        private const val HANDSHAKE_DROP_RETRY_MS = 1_200L
+        private const val MAX_HANDSHAKE_DROPS_BEFORE_UNPAIR = 3
         private const val MAX_BACKOFF_MS = 30_000L
 
         internal fun discoverCandidateHosts(preferredHost: String? = null): List<String> {

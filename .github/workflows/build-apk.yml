@@ -102,9 +102,9 @@ jobs:
         run: |
           set -euo pipefail
           TAG="bridge-latest"
-          TITLE="TV360 Bridge v2.0.0 APK (Bản mới nhất)"
+          TITLE="TV360 Bridge v2.0.1 APK (Bản mới nhất)"
           NOTES=$(cat <<'EOF'
-          **TV360 Bridge v2.0.0** — Ứng dụng cầu nối cài lên Box Viettel TV360 để điều khiển từ xa qua 4G/MQTT (~100 km, không cần chung WiFi):
+          **TV360 Bridge v2.0.1** — Ứng dụng cầu nối cài lên Box Viettel TV360 để điều khiển từ xa qua 4G/MQTT (~100 km, không cần chung WiFi):
 
           - **Android TV Remote v2 (cổng 6466/6467):** Ghép 1 lần qua mã 6 ký tự (không cần bật Nhà phát triển / ADB), tự kết nối lại sau mất điện hoặc mất mạng.
           - **YouTube 1 chạm (On-Box Resolver):** Tự phân giải link video, livestream (`@handle/live`) và từ khóa tiếng Việt để mở phát thẳng toàn màn hình trên YouTube TV.

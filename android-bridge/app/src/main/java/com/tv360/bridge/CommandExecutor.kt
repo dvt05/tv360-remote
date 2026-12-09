@@ -615,7 +615,7 @@ class CommandExecutor(
     }
 
     companion object {
-        const val APP_VERSION = "2.0.0"
+        const val APP_VERSION = "2.0.1"
         private const val KEYCODE_DPAD_CENTER = 23
         private const val KEYCODE_TV = 170
         private const val KEYCODE_WAKEUP = 224
