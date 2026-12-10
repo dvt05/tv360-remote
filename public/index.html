@@ -13,7 +13,7 @@
   <link rel="stylesheet" href="./css/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell mode-youtube" id="appShell">
     <!-- Top Header -->
     <header class="topbar">
       <div class="brand">
@@ -49,6 +49,12 @@
       <div class="telemetry-context" id="boxScreenTitle" style="display:none;"></div>
     </section>
 
+    <!-- UI Mode Switcher (YouTube nhanh vs Remote đầy đủ) -->
+    <nav class="mode-switch" role="tablist" aria-label="Chế độ giao diện">
+      <button type="button" class="mode-btn active" data-ui-mode="youtube" role="tab" aria-selected="true">▶ YouTube nhanh</button>
+      <button type="button" class="mode-btn" data-ui-mode="full" role="tab" aria-selected="false">Remote đầy đủ</button>
+    </nav>
+
     <!-- Android TV Remote v2 Pairing Banner -->
     <section class="pair-banner" id="pairRemoteBanner" style="display:none;" aria-live="polite">
       <div class="pair-banner-head">
@@ -56,7 +62,10 @@
           <strong id="pairBannerTitle">Ghép Remote v2 (Bất tử sau mất điện)</strong>
           <p class="hint" id="pairBannerDesc">Ghép 1 lần qua mã 6 ký tự trên TV để điều khiển ổn định không cần ADB.</p>
         </div>
-        <button type="button" class="btn-primary pair-start-btn" id="btnPairStart">Ghép Remote v2</button>
+        <div class="pair-banner-actions">
+          <button type="button" class="btn-primary pair-start-btn" id="btnPairStart">Ghép Remote v2</button>
+          <button type="button" class="pair-dismiss-btn" id="btnPairDismiss" title="Ẩn thông báo này" aria-label="Ẩn thông báo">×</button>
+        </div>
       </div>
       <form class="pair-code-form" id="pairCodeForm" style="display:none;">
         <input
@@ -167,7 +176,7 @@
             type="text"
             class="text-input"
             id="ytInput"
-            placeholder="Dán link YouTube hoặc gõ từ khóa tiếng Việt..."
+            placeholder="Gõ tên kênh / bài hát hoặc dán link YouTube..."
             autocomplete="off"
           />
           <button type="submit" class="btn-primary" id="btnYtPlay">Phát ngay</button>
@@ -176,7 +185,17 @@
           <input type="checkbox" id="ytAutoplayCheck" checked />
           <span>Tự phát video đầu tiên</span>
         </label>
-        <div class="yt-section-label">YouTube yêu thích (1 chạm)</div>
+        <div class="yt-recent-wrap" id="ytRecentWrap" style="display:none;">
+          <div class="yt-section-row">
+            <span class="yt-section-label">Vừa phát gần đây</span>
+            <button type="button" class="link-mini-btn" id="btnClearRecentYt">Xóa</button>
+          </div>
+          <div class="yt-recent-chips" id="ytRecentChips"></div>
+        </div>
+        <div class="yt-section-row">
+          <span class="yt-section-label">YouTube yêu thích (1 chạm)</span>
+          <button type="button" class="link-mini-btn" id="btnQuickEditYt">+ Sửa kênh</button>
+        </div>
         <div class="yt-presets-grid" id="ytPresetsGrid"></div>
       </div>
 
@@ -242,6 +261,17 @@
           <button class="btn-secondary" id="btnClearLogs" style="height:30px; font-size:11.5px;">Xóa log</button>
         </div>
       </div>
+    </section>
+
+    <!-- Compact Controls Bar (visible in YouTube nhanh mode: Volume + Quick Apps + Home) -->
+    <section class="compact-controls" id="compactControlsBar" aria-label="Âm lượng và ứng dụng nhanh">
+      <div class="compact-vol-row">
+        <button type="button" class="r-btn compact-vol-btn" data-key="VOLUME_DOWN" data-repeat="true" aria-label="Giảm âm lượng">− Giảm</button>
+        <div class="compact-vol-readout" id="compactVolLabel">VOL</div>
+        <button type="button" class="r-btn compact-vol-btn" data-key="VOLUME_UP" data-repeat="true" aria-label="Tăng âm lượng">+ Tăng</button>
+        <button type="button" class="r-btn compact-mute-btn" data-key="VOLUME_MUTE" aria-label="Tắt tiếng">Tắt tiếng</button>
+      </div>
+      <div class="compact-apps-row" id="compactQuickApps"></div>
     </section>
 
     <!-- Simulator Quick Launch Banner -->

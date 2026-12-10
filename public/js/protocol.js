@@ -581,6 +581,23 @@ export function commandToAdbPreview(cmd) {
   }
 }
 
+export function sanitizeUiMode(mode) {
+  return mode === 'full' ? 'full' : 'youtube';
+}
+
+export function pushRecentYouTube(list, entry, max = 5) {
+  const safeList = Array.isArray(list) ? list : [];
+  const rawInput = String(entry?.input ?? '').trim();
+  if (!rawInput) return safeList.slice(0, max);
+  const title = String(entry?.title ?? rawInput).trim() || rawInput;
+  const mode = entry?.mode === 'browse' ? 'browse' : 'autoplay';
+  const key = rawInput.toLowerCase();
+  const filtered = safeList.filter(
+    (item) => item && typeof item.input === 'string' && item.input.trim().toLowerCase() !== key
+  );
+  return [{ title, input: rawInput, mode }, ...filtered].slice(0, Math.max(1, max));
+}
+
 export function getDefaultConfig() {
   return {
     brokerPreset: 'emqx-public',
@@ -591,10 +608,13 @@ export function getDefaultConfig() {
     pin: generatePin(),
     deviceName: 'Box Viettel Phòng Khách',
     haptics: true,
+    uiMode: 'youtube',
+    hidePairBanner: false,
     channelEnsureApp: true,
     channelConfirmOk: false,
     channels: DEFAULT_CHANNELS.map((c) => ({ ...c })),
     youtubePresets: DEFAULT_YOUTUBE_PRESETS.map((p) => ({ ...p })),
+    recentYouTube: [],
   };
 }
 
@@ -611,6 +631,8 @@ export function loadConfig() {
       ...defaults,
       ...parsed,
       roomId: sanitizeRoomId(parsed.roomId || defaults.roomId),
+      uiMode: sanitizeUiMode(parsed.uiMode),
+      hidePairBanner: Boolean(parsed.hidePairBanner),
       channels:
         Array.isArray(parsed.channels) && parsed.channels.length
           ? parsed.channels
@@ -619,6 +641,9 @@ export function loadConfig() {
         Array.isArray(parsed.youtubePresets)
           ? parsed.youtubePresets
           : defaults.youtubePresets,
+      recentYouTube: Array.isArray(parsed.recentYouTube)
+        ? parsed.recentYouTube.filter((r) => r && typeof r.input === 'string' && r.input.trim()).slice(0, 5)
+        : [],
     };
   } catch {
     return defaults;

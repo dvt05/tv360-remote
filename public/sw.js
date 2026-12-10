@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tv360-remote-v2';
+const CACHE_NAME = 'tv360-remote-v2.1';
 const ASSETS = [
   './',
   './index.html',

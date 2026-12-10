@@ -398,3 +398,35 @@ test('MqttWsClient processes Blob messages sequentially via promise queue', asyn
     globalThis.Blob = OriginalBlob;
   }
 });
+
+test('YouTube-first UI mode config defaults, sanitization, and recent YouTube deduplication', () => {
+  const defaults = protocol.getDefaultConfig();
+  assert.equal(defaults.uiMode, 'youtube');
+  assert.equal(defaults.hidePairBanner, false);
+  assert.deepEqual(defaults.recentYouTube, []);
+
+  assert.equal(protocol.sanitizeUiMode('full'), 'full');
+  assert.equal(protocol.sanitizeUiMode('youtube'), 'youtube');
+  assert.equal(protocol.sanitizeUiMode('invalid'), 'youtube');
+  assert.equal(protocol.sanitizeUiMode(null), 'youtube');
+
+  let recents = [];
+  recents = protocol.pushRecentYouTube(recents, { title: 'VTV24', input: 'thời sự vtv24', mode: 'autoplay' }, 3);
+  recents = protocol.pushRecentYouTube(recents, { title: 'Bolero', input: 'nhạc bolero xưa', mode: 'autoplay' }, 3);
+  recents = protocol.pushRecentYouTube(recents, { title: 'Cải lương', input: 'cải lương hồ quảng', mode: 'browse' }, 3);
+  recents = protocol.pushRecentYouTube(recents, { title: 'VTV24 mới', input: 'Thời Sự VTV24', mode: 'autoplay' }, 3);
+  assert.equal(recents.length, 3);
+  assert.equal(recents[0].title, 'VTV24 mới');
+  assert.equal(recents[1].title, 'Cải lương');
+  assert.equal(recents[2].title, 'Bolero');
+
+  // Adding a 4th unique item evicts oldest
+  recents = protocol.pushRecentYouTube(recents, { title: 'VTV1', input: '@vtv1/live', mode: 'autoplay' }, 3);
+  assert.equal(recents.length, 3);
+  assert.equal(recents[0].title, 'VTV1');
+  assert.equal(recents[2].title, 'Cải lương');
+
+  // Empty/invalid input ignored
+  const unchanged = protocol.pushRecentYouTube(recents, { title: 'Empty', input: '   ' }, 3);
+  assert.equal(unchanged.length, 3);
+});

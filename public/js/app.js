@@ -14,7 +14,9 @@ import {
   generateRoomId,
   loadConfig,
   normalizeYouTubeInput,
+  pushRecentYouTube,
   sanitizeRoomId,
+  sanitizeUiMode,
   saveConfig,
 } from './protocol.js';
 
@@ -46,6 +48,7 @@ let dialAutoTimer = null;
 let toastTimer = null;
 
 // DOM Elements
+const elAppShell = document.getElementById('appShell');
 const elDeviceTitle = document.getElementById('deviceTitle');
 const elMqttDot = document.getElementById('mqttDot');
 const elMqttStatusText = document.getElementById('mqttStatusText');
@@ -57,15 +60,22 @@ const elPairRemoteBanner = document.getElementById('pairRemoteBanner');
 const elPairBannerTitle = document.getElementById('pairBannerTitle');
 const elPairBannerDesc = document.getElementById('pairBannerDesc');
 const elBtnPairStart = document.getElementById('btnPairStart');
+const elBtnPairDismiss = document.getElementById('btnPairDismiss');
 const elPairCodeForm = document.getElementById('pairCodeForm');
 const elPairCodeInput = document.getElementById('pairCodeInput');
 const elBtnPairCancel = document.getElementById('btnPairCancel');
 const elVolLabel = document.getElementById('volLabel');
+const elCompactVolLabel = document.getElementById('compactVolLabel');
+const elCompactQuickApps = document.getElementById('compactQuickApps');
 const elQuickApps = document.getElementById('quickAppsStrip');
 const elFavChannels = document.getElementById('favChannelsStrip');
 const elYtPlayForm = document.getElementById('ytPlayForm');
 const elYtInput = document.getElementById('ytInput');
 const elYtAutoplayCheck = document.getElementById('ytAutoplayCheck');
+const elYtRecentWrap = document.getElementById('ytRecentWrap');
+const elYtRecentChips = document.getElementById('ytRecentChips');
+const elBtnClearRecentYt = document.getElementById('btnClearRecentYt');
+const elBtnQuickEditYt = document.getElementById('btnQuickEditYt');
 const elYtPresetsGrid = document.getElementById('ytPresetsGrid');
 const elChkChannelEnsureApp = document.getElementById('chkChannelEnsureApp');
 const elDialDigits = document.getElementById('dialDigits');
@@ -166,25 +176,39 @@ function updateSimulatorLink() {
 
 function renderQuickApps() {
   elQuickApps.innerHTML = '';
+  elCompactQuickApps.innerHTML = '';
   for (const app of QUICK_APPS) {
-    const btn = document.createElement('button');
-    btn.className = `r-btn pill-btn${app.id === 'tv360' ? ' app-tv360' : ''}`;
-    btn.textContent = app.name;
-    btn.addEventListener('click', () => {
-      vibrate(20);
-      sendCommand(
-        {
-          type: 'APP',
-          app: app.id,
-          name: app.name,
-          packageName: app.packageName,
-          fallbackPackages: app.fallbackPackages,
-        },
-        `Mở ${app.name}`
-      );
-    });
-    elQuickApps.appendChild(btn);
+    const makeBtn = (extraClass = '') => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `r-btn pill-btn${app.id === 'tv360' ? ' app-tv360' : ''}${extraClass ? ` ${extraClass}` : ''}`;
+      btn.textContent = app.name;
+      btn.addEventListener('click', () => {
+        vibrate(20);
+        sendCommand(
+          {
+            type: 'APP',
+            app: app.id,
+            name: app.name,
+            packageName: app.packageName,
+            fallbackPackages: app.fallbackPackages,
+          },
+          `Mở ${app.name}`
+        );
+      });
+      return btn;
+    };
+    elQuickApps.appendChild(makeBtn());
+    if (app.id === 'tv360' || app.id === 'youtube' || app.id === 'vtvgo') {
+      elCompactQuickApps.appendChild(makeBtn('compact-app-btn'));
+    }
   }
+  const homeBtn = document.createElement('button');
+  homeBtn.type = 'button';
+  homeBtn.className = 'r-btn pill-btn compact-app-btn';
+  homeBtn.textContent = 'Trang chủ';
+  homeBtn.addEventListener('click', () => sendKey('HOME'));
+  elCompactQuickApps.appendChild(homeBtn);
 }
 
 function sendChannelCommand(number, name = '') {
@@ -217,6 +241,51 @@ function renderFavChannels() {
   }
 }
 
+function recordRecentYouTube(title, input, mode) {
+  config.recentYouTube = pushRecentYouTube(config.recentYouTube, { title, input, mode }, 5);
+  saveConfig(config);
+  renderRecentYouTube();
+}
+
+function renderRecentYouTube() {
+  const items = Array.isArray(config.recentYouTube) ? config.recentYouTube : [];
+  elYtRecentChips.innerHTML = '';
+  if (!items.length) {
+    elYtRecentWrap.style.display = 'none';
+    return;
+  }
+  elYtRecentWrap.style.display = 'flex';
+  for (const item of items) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'r-btn yt-recent-chip';
+    btn.textContent = item.title || item.input;
+    btn.addEventListener('click', () => {
+      const norm = normalizeYouTubeInput(item.input);
+      if (!norm.ok) {
+        showToast(norm.error || 'Mục YouTube không hợp lệ');
+        return;
+      }
+      const mode = item.mode === 'browse' ? 'browse' : 'autoplay';
+      vibrate(20);
+      const ok = sendCommand(
+        {
+          type: 'YOUTUBE',
+          input: norm.normalized,
+          mode,
+          title: item.title || norm.normalized,
+        },
+        `YouTube: ${item.title || norm.normalized}`
+      );
+      if (ok) {
+        recordRecentYouTube(item.title || norm.normalized, norm.normalized, mode);
+        showToast(`Đang mở YouTube: ${item.title || norm.normalized}`);
+      }
+    });
+    elYtRecentChips.appendChild(btn);
+  }
+}
+
 function renderYouTubePresets() {
   elYtPresetsGrid.innerHTML = '';
   const presets = Array.isArray(config.youtubePresets) ? config.youtubePresets : DEFAULT_YOUTUBE_PRESETS;
@@ -224,7 +293,7 @@ function renderYouTubePresets() {
     const empty = document.createElement('p');
     empty.className = 'hint';
     empty.style.gridColumn = '1 / -1';
-    empty.textContent = 'Chưa có nút YouTube yêu thích. Mở Cài đặt để thêm nút bấm nhanh.';
+    empty.textContent = 'Chưa có nút YouTube yêu thích. Bấm "+ Sửa kênh" để thêm nút bấm nhanh.';
     elYtPresetsGrid.appendChild(empty);
     return;
   }
@@ -256,6 +325,7 @@ function renderYouTubePresets() {
         `YouTube: ${preset.name}`
       );
       if (ok) {
+        recordRecentYouTube(preset.name, norm.normalized, mode);
         showToast(`Đang mở YouTube: ${preset.name}`);
       }
     });
@@ -264,11 +334,14 @@ function renderYouTubePresets() {
 }
 
 function renderPairingBanner() {
+  const isAwaiting = boxState?.pairingState === 'awaiting_code';
+  const isYoutubeMode = sanitizeUiMode(config.uiMode) === 'youtube';
   const showBanner = Boolean(
     boxState?.online &&
       boxState.pairingState &&
       boxState.pairingState !== 'paired' &&
-      boxState.pairingState !== 'unavailable'
+      boxState.pairingState !== 'unavailable' &&
+      (isAwaiting || (!isYoutubeMode && !config.hidePairBanner))
   );
 
   if (!showBanner) {
@@ -279,15 +352,17 @@ function renderPairingBanner() {
   }
 
   elPairRemoteBanner.style.display = 'flex';
-  if (boxState.pairingState === 'awaiting_code') {
+  if (isAwaiting) {
     elPairBannerTitle.textContent = 'Nhập mã 6 ký tự trên màn hình TV';
     elPairBannerDesc.textContent = 'Kiểm tra màn hình TV đang hiện mã hex (VD: A1B2C3) rồi nhập vào ô dưới.';
     elBtnPairStart.style.display = 'none';
+    elBtnPairDismiss.style.display = 'none';
     elPairCodeForm.style.display = 'flex';
   } else {
     elPairBannerTitle.textContent = 'Chưa ghép Remote v2 (Bất tử sau mất điện)';
     elPairBannerDesc.textContent = 'Ghép 1 lần qua mã 6 ký tự trên TV để điều khiển ổn định không cần ADB.';
     elBtnPairStart.style.display = 'inline-flex';
+    elBtnPairDismiss.style.display = 'inline-grid';
     elPairCodeForm.style.display = 'none';
     elPairCodeInput.value = '';
   }
@@ -301,6 +376,7 @@ function renderBoxState() {
     elBoxScreenTitle.textContent = '';
     elBoxScreenTitle.style.display = 'none';
     elVolLabel.textContent = 'VOL';
+    elCompactVolLabel.textContent = 'VOL';
     renderPairingBanner();
     return;
   }
@@ -332,7 +408,9 @@ function renderBoxState() {
     );
   }
   if (typeof boxState.volume === 'number') {
-    elVolLabel.textContent = boxState.muted ? 'MUTE' : `V${boxState.volume}`;
+    const volText = boxState.muted ? 'MUTE' : `V${boxState.volume}`;
+    elVolLabel.textContent = volText;
+    elCompactVolLabel.textContent = boxState.muted ? 'Tắt tiếng' : `Âm ${boxState.volume}%`;
     parts.push(boxState.muted ? 'Tắt tiếng' : `Âm lượng ${boxState.volume}%`);
   }
   if (boxState.engine) {
@@ -585,6 +663,57 @@ function bindPairingBanner() {
     elPairCodeInput.value = '';
     sendCommand({ type: 'PAIR_TV_CANCEL' }, 'Hủy ghép Remote v2');
   });
+
+  elBtnPairDismiss.addEventListener('click', () => {
+    config.hidePairBanner = true;
+    saveConfig(config);
+    renderPairingBanner();
+    showToast('Đã ẩn thông báo ghép Remote v2');
+  });
+}
+
+function activateDeckTab(target) {
+  const tabBtns = document.querySelectorAll('.tab-btn');
+  const panels = document.querySelectorAll('.tab-panel');
+  tabBtns.forEach((b) => {
+    const active = b.dataset.tab === target;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', String(active));
+  });
+  panels.forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
+}
+
+function applyUiMode(mode, { persist = true } = {}) {
+  const safeMode = sanitizeUiMode(mode);
+  config.uiMode = safeMode;
+  if (persist) saveConfig(config);
+
+  elAppShell.classList.toggle('mode-youtube', safeMode === 'youtube');
+  elAppShell.classList.toggle('mode-full', safeMode === 'full');
+
+  document.querySelectorAll('.mode-btn').forEach((btn) => {
+    const active = btn.dataset.uiMode === safeMode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+
+  if (safeMode === 'youtube') {
+    const activeTab = document.querySelector('.tab-btn.active')?.dataset.tab;
+    if (activeTab !== 'youtube' && activeTab !== 'logs') {
+      activateDeckTab('youtube');
+    }
+  }
+  renderPairingBanner();
+}
+
+function bindUiModeSwitch() {
+  document.querySelectorAll('.mode-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      vibrate(12);
+      applyUiMode(btn.dataset.uiMode);
+    });
+  });
+  applyUiMode(config.uiMode, { persist: false });
 }
 
 // Tab YouTube 1 chạm
@@ -614,9 +743,24 @@ function bindYouTube() {
       `YouTube (${mode === 'autoplay' ? 'phát thẳng' : 'tìm kiếm'}): ${norm.normalized}`
     );
     if (ok) {
+      const displayTitle = norm.kind === 'search' ? norm.normalized : norm.normalized.replace(/^https:\/\/www\.youtube\.com\//i, '');
+      recordRecentYouTube(displayTitle, norm.normalized, mode);
       elYtInput.value = '';
       showToast(mode === 'autoplay' ? 'Đang gửi lệnh phát thẳng YouTube...' : 'Đang mở trang tìm kiếm YouTube...');
     }
+  });
+
+  elBtnClearRecentYt.addEventListener('click', () => {
+    config.recentYouTube = [];
+    saveConfig(config);
+    renderRecentYouTube();
+  });
+
+  elBtnQuickEditYt.addEventListener('click', () => {
+    openSettings();
+    setTimeout(() => {
+      elYtEditorList.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 80);
   });
 }
 
@@ -669,16 +813,9 @@ function bindNumpad() {
 // Chuyển tab dưới cùng
 function bindTabs() {
   const tabBtns = document.querySelectorAll('.tab-btn');
-  const panels = document.querySelectorAll('.tab-panel');
   tabBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
-      const target = btn.dataset.tab;
-      tabBtns.forEach((b) => {
-        const active = b === btn;
-        b.classList.toggle('active', active);
-        b.setAttribute('aria-selected', String(active));
-      });
-      panels.forEach((p) => p.classList.toggle('active', p.id === `tab-${target}`));
+      activateDeckTab(btn.dataset.tab);
     });
   });
 }
@@ -919,6 +1056,8 @@ function bindSettings() {
 renderQuickApps();
 renderFavChannels();
 renderYouTubePresets();
+renderRecentYouTube();
+bindUiModeSwitch();
 bindRemoteButtons();
 bindPairingBanner();
 bindYouTube();
