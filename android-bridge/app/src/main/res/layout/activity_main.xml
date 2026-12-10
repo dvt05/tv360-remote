@@ -40,7 +40,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="TV360 Bridge v2 — Cầu nối 4G / MQTT"
+                    android:text="TV360 Bridge v2.0.2 — Cầu nối 4G / MQTT"
                     android:textColor="#F8FAFC"
                     android:textSize="20sp"
                     android:textStyle="bold" />
@@ -92,11 +92,11 @@
                     android:textSize="14sp" />
 
                 <TextView
-                    android:id="@+id/txtAccessibilityStatus"
+                    android:id="@+id/txtOverlayStatus"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="5dp"
-                    android:text="Trợ năng dự phòng: Chưa bật"
+                    android:text="Mở YouTube từ nền (Hiển thị trên app khác): Chưa bật"
                     android:textColor="#CBD5E1"
                     android:textSize="14sp" />
 
@@ -399,14 +399,14 @@
                 android:orientation="horizontal">
 
                 <Button
-                    android:id="@+id/btnAccessibility"
+                    android:id="@+id/btnOverlayPermission"
                     android:layout_width="0dp"
                     android:layout_height="46dp"
                     android:layout_marginEnd="6dp"
                     android:layout_weight="1"
                     android:background="@drawable/bg_button_tv"
                     android:focusable="true"
-                    android:text="Bật Trợ năng dự phòng"
+                    android:text="Bật Mở YouTube từ nền"
                     android:textAllCaps="false"
                     android:textColor="#34D399"
                     android:textSize="13sp" />

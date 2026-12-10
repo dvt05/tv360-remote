@@ -102,14 +102,14 @@ jobs:
         run: |
           set -euo pipefail
           TAG="bridge-latest"
-          TITLE="TV360 Bridge v2.0.1 APK (Bản mới nhất)"
+          TITLE="TV360 Bridge v2.0.2 APK (Bản mới nhất)"
           NOTES=$(cat <<'EOF'
-          **TV360 Bridge v2.0.1** — Ứng dụng cầu nối cài lên Box Viettel TV360 để điều khiển từ xa qua 4G/MQTT (~100 km, không cần chung WiFi):
+          **TV360 Bridge v2.0.2** — Ứng dụng cầu nối cài lên Box Viettel TV360 để điều khiển từ xa qua 4G/MQTT (~100 km, không cần chung WiFi):
 
-          - **Android TV Remote v2 (cổng 6466/6467):** Ghép 1 lần qua mã 6 ký tự (không cần bật Nhà phát triển / ADB), tự kết nối lại sau mất điện hoặc mất mạng.
-          - **YouTube 1 chạm (On-Box Resolver):** Tự phân giải link video, livestream (`@handle/live`) và từ khóa tiếng Việt để mở phát thẳng toàn màn hình trên YouTube TV.
-          - **Mã QR ghép nối ngay trên TV:** Quét bằng điện thoại để mở Web Remote đã điền sẵn Mã phòng & PIN (mặc định không nhúng mật khẩu Broker riêng).
-          - **Bảo mật HMAC-SHA256 v2:** Ký toàn bộ gói lệnh, chống replay (120s), Direct Boot & Foreground Service `specialUse` chạy bền 24/7.
+          - **Vượt chặn mở YouTube từ nền (`SYSTEM_ALERT_WINDOW`):** Thêm nút **Bật Mở YouTube từ nền** (Hiển thị trên ứng dụng khác), chạy ngon kể cả trên ROM Box Viettel ẩn mục Trợ năng.
+          - **Nâng cấp TLS Remote v2 (cổng 6466/6467):** Chứng chỉ chuẩn leaf client (`CA=false` + `KeyUsage` + `clientAuth`), tắt TLS session cache, tự dò IP LAN Box & `127.0.0.1`, tự fallback `TLSv1.2`, kèm log chẩn đoán TLS ngắn ngay trên TV.
+          - **Ký APK Release cố định:** Nâng cấp các bản sau cài đè trực tiếp không cần gỡ app cũ.
+          - **YouTube 1 chạm & Bảo mật HMAC-SHA256 v2:** Tự phân giải video/livestream/tìm kiếm tiếng Việt, chống replay 120s, Direct Boot chạy bền 24/7.
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then

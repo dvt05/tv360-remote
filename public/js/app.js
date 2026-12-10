@@ -28,6 +28,7 @@ if ('serviceWorker' in navigator) {
 const ENGINE_LABELS = {
   atv_remote_v2: 'Remote v2',
   adb: 'ADB',
+  overlay: 'Vượt chạy ngầm',
   accessibility: 'Trợ năng',
   basic: 'Cơ bản',
   simulator: 'Giả lập',

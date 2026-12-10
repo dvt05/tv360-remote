@@ -66,4 +66,17 @@ class CommandExecutorUtilsTest {
         assertTrue(api29Home.contains("Android 10+"))
         assertTrue(api29Home.contains("Remote v2"))
     }
+
+    @Test
+    fun overlayPermissionExemptsAndroid10PlusBalWarningAndAdbPreCheck() {
+        assertFalse(CommandExecutor.shouldPreferAdbBeforeStartActivity(34, overlayGranted = true))
+        assertTrue(CommandExecutor.shouldPreferAdbBeforeStartActivity(34, overlayGranted = false))
+
+        val exemptDetail = CommandExecutor.formatIntentLaunchDetail("Intent mở YouTube: VTV1", 34, overlayGranted = true)
+        assertFalse("Overlay-exempt launch should not warn", exemptDetail.contains("⚠️"))
+        assertTrue(exemptDetail.contains("vượt chạy ngầm"))
+
+        val blockedWarning = CommandExecutor.formatIntentLaunchDetail("Intent mở YouTube: VTV1", 34, overlayGranted = false)
+        assertTrue(blockedWarning.contains("Hiển thị trên ứng dụng khác"))
+    }
 }

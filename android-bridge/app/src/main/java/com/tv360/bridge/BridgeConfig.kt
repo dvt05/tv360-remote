@@ -200,6 +200,7 @@ data class BridgeUiState(
     val remoteV2Ready: Boolean = false,
     val pairingState: String = "unpaired",
     val adbReady: Boolean = false,
+    val overlayReady: Boolean = false,
     val accessibilityReady: Boolean = false,
     val batteryUnrestricted: Boolean = false,
     val screenTitle: String = "",

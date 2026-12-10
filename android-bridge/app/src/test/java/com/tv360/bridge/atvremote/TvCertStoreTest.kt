@@ -858,20 +858,215 @@ class TvCertStoreTest {
     }
 
     @Test
-    fun selfSignedCertIncludesBasicConstraintsAndSanExtensions() {
+    fun selfSignedCertIsLeafClientCertWithKeyUsageEkuAndSan() {
         val store = TvCertStore(tempFolder.newFolder("ext-check"))
         val (_, cert) = store.ensureKeyAndCert()
 
-        // BasicConstraints cA=TRUE, pathLenConstraint=0 => X509Certificate.getBasicConstraints() == 0
-        assertEquals(0, cert.basicConstraints)
+        // Leaf client cert: BasicConstraints cA=FALSE => getBasicConstraints() == -1
+        assertEquals(-1, cert.basicConstraints)
 
-        // SubjectAlternativeName includes dNSName (tag 2) = "tv360-bridge"
+        // KeyUsage: digitalSignature (bit 0) + keyEncipherment (bit 2), NOT keyCertSign (bit 5)
+        val ku = cert.keyUsage
+        assertNotNull("Expected KeyUsage extension", ku)
+        assertTrue("Expected digitalSignature=true", ku[0])
+        assertTrue("Expected keyEncipherment=true", ku[2])
+        assertFalse("Non-CA leaf cert must NOT assert keyCertSign", ku[5])
+
+        // ExtendedKeyUsage: clientAuth (1.3.6.1.5.5.7.3.2) + serverAuth (1.3.6.1.5.5.7.3.1)
+        val eku = cert.extendedKeyUsage
+        assertNotNull("Expected ExtendedKeyUsage extension", eku)
+        assertTrue("Expected clientAuth EKU, got $eku", "1.3.6.1.5.5.7.3.2" in eku)
+        assertTrue("Expected serverAuth EKU, got $eku", "1.3.6.1.5.5.7.3.1" in eku)
+
+        // SubjectAlternativeName includes dNSName (tag 2) = "atvremote"
         val sans = cert.subjectAlternativeNames
         assertNotNull("Expected SubjectAlternativeName extension", sans)
         assertTrue(
-            "Expected dNSName=tv360-bridge in SANs, got $sans",
-            sans.any { entry -> entry.size >= 2 && entry[0] == 2 && entry[1] == "tv360-bridge" }
+            "Expected dNSName=atvremote in SANs, got $sans",
+            sans.any { entry -> entry.size >= 2 && entry[0] == 2 && entry[1] == "atvremote" }
         )
+    }
+
+    @Test
+    fun createSslContextUsesTlsDisablesSessionCacheAndRecordsHandshakeTrace() {
+        val clientStore = TvCertStore(tempFolder.newFolder("trace-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("trace-server"))
+        clientStore.ensureKeyAndCert()
+        serverStore.ensureKeyAndCert()
+
+        val trace = TlsHandshakeTrace()
+        val clientCtx = clientStore.createSslContext(trace)
+        assertEquals("TLS", clientCtx.protocol)
+        assertEquals(0, clientCtx.clientSessionContext.sessionCacheSize)
+
+        val serverCtx = serverStore.createSslContext()
+        val serverSocket = (serverCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val serverFuture = executor.submit {
+                (serverSocket.accept() as SSLSocket).use { it.startHandshake() }
+            }
+            (clientCtx.socketFactory.createSocket("127.0.0.1", serverSocket.localPort) as SSLSocket).use { c ->
+                c.startHandshake()
+            }
+            serverFuture.get(5, TimeUnit.SECONDS)
+
+            assertTrue("Expected serverCertChecked=true in trace", trace.serverCertChecked)
+            assertTrue("Expected clientAliasCalls >= 1 in trace", trace.clientAliasCalls >= 1)
+            assertTrue("Trace summary should include srv=1,cli=", trace.toShortString().contains("srv=1,cli="))
+        } finally {
+            serverSocket.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun orderCandidateHostsPrefersRfc1918LanBeforeLoopbackAndFiltersLinkLocal() {
+        val defaultOrder = AndroidTvRemoteClient.orderCandidateHosts(
+            discoveredLanHosts = listOf("169.254.10.20", "192.168.1.50", "10.0.0.8"),
+            preferredHost = null
+        )
+        assertEquals(listOf("192.168.1.50", "10.0.0.8", "127.0.0.1"), defaultOrder)
+
+        val preferredLoopback = AndroidTvRemoteClient.orderCandidateHosts(
+            discoveredLanHosts = listOf("192.168.1.50"),
+            preferredHost = "127.0.0.1"
+        )
+        assertEquals(listOf("127.0.0.1", "192.168.1.50"), preferredLoopback)
+    }
+
+    @Test
+    fun remoteClientFallsBackToTls12WhenServerDropsFirstDefaultHandshake() {
+        val clientStore = TvCertStore(tempFolder.newFolder("tls12-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("tls12-server"))
+        clientStore.ensureKeyAndCert()
+        clientStore.isPaired = true
+        val serverCtx = serverStore.createSslContext()
+
+        val remoteServer = (serverCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+            enabledProtocols = arrayOf("TLSv1.2")
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        val connectedLatch = CountDownLatch(1)
+        val negotiatedProtocol = AtomicReference("")
+        val seenConnections = AtomicInteger(0)
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { connected, state, _ ->
+                if (connected && state == PairingState.PAIRED) connectedLatch.countDown()
+            },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = remoteServer.localPort,
+            remotePort = remoteServer.localPort,
+            postPairingConnectDelayMs = 50L,
+            handshakeDropRetryMs = 100L,
+            candidateHostsProvider = { listOf("127.0.0.1") }
+        )
+
+        try {
+            executor.submit {
+                while (!remoteServer.isClosed) {
+                    try {
+                        val s = remoteServer.accept() as SSLSocket
+                        if (seenConnections.incrementAndGet() == 1) {
+                            // Simulate Box closing TCP (EOF) on first default-profile attempt
+                            s.close()
+                            continue
+                        }
+                        s.use { sock ->
+                            sock.startHandshake()
+                            negotiatedProtocol.set(sock.session.protocol)
+                            ProtoWire.writeFramed(sock.outputStream, encodeBytesField(1, encodeVarintField(1, 0x263)))
+                            ProtoWire.decodeRemoteMessage(ProtoWire.readFramed(sock.inputStream)!!)
+                            ProtoWire.writeFramed(sock.outputStream, encodeBytesField(2, encodeVarintField(1, 0x263)))
+                            ProtoWire.decodeRemoteMessage(ProtoWire.readFramed(sock.inputStream)!!)
+                            while (ProtoWire.readFramed(sock.inputStream) != null) {
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            client.start()
+            assertTrue("Expected TLSv1.2 fallback to connect immediately", connectedLatch.await(5, TimeUnit.SECONDS))
+            assertEquals("TLSv1.2", negotiatedProtocol.get())
+            assertTrue(client.isConnected)
+        } finally {
+            client.shutdown()
+            remoteServer.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun remoteClientFallsBackToNextHostWhenFirstHostClosesTlsHandshake() {
+        val clientStore = TvCertStore(tempFolder.newFolder("hostfb-client"))
+        val serverStore = TvCertStore(tempFolder.newFolder("hostfb-server"))
+        clientStore.ensureKeyAndCert()
+        clientStore.isPaired = true
+        val serverCtx = serverStore.createSslContext()
+
+        val goodServer = (serverCtx.serverSocketFactory
+            .createServerSocket(0, 1, InetAddress.getByName("127.0.0.1")) as SSLServerSocket).apply {
+            needClientAuth = true
+        }
+        val port = goodServer.localPort
+        // Bad server bound on 127.0.0.2 with same port immediately closes TCP (EOF) during TLS handshake
+        val badHostServer = ServerSocket(port, 4, InetAddress.getByName("127.0.0.2"))
+
+        val executor = Executors.newFixedThreadPool(2)
+        val connectedLatch = CountDownLatch(1)
+        val connectedDetail = AtomicReference("")
+
+        val client = AndroidTvRemoteClient(
+            certStore = clientStore,
+            onStateChanged = { connected, state, detail ->
+                if (connected && state == PairingState.PAIRED) {
+                    connectedDetail.set(detail)
+                    connectedLatch.countDown()
+                }
+            },
+            onTvPowerChanged = {},
+            onVolumeChanged = { _, _, _ -> },
+            pairingPort = port,
+            remotePort = port,
+            postPairingConnectDelayMs = 50L,
+            handshakeDropRetryMs = 100L,
+            candidateHostsProvider = { listOf("127.0.0.2", "127.0.0.1") }
+        )
+
+        try {
+            executor.submit {
+                while (!badHostServer.isClosed) {
+                    try {
+                        badHostServer.accept().close()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            executor.submit { serveRemoteHandshakes(goodServer) }
+
+            client.start()
+            assertTrue(
+                "Expected client to fall back from 127.0.0.2 (EOF) to 127.0.0.1 and connect",
+                connectedLatch.await(5, TimeUnit.SECONDS)
+            )
+            assertTrue("Expected connected detail to mention 127.0.0.1, got ${connectedDetail.get()}", connectedDetail.get().contains("127.0.0.1"))
+            assertTrue(client.isConnected)
+        } finally {
+            client.shutdown()
+            badHostServer.close()
+            goodServer.close()
+            executor.shutdownNow()
+        }
     }
 
     @Test

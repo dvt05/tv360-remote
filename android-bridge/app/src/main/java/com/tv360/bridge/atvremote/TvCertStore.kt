@@ -31,6 +31,22 @@ import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
 
 /**
+ * Diagnostic snapshot for a single TLS handshake attempt (helps pinpoint whether
+ * the TV server closed before ServerHello or after CertificateRequest).
+ */
+class TlsHandshakeTrace {
+    @Volatile var serverCertChecked: Boolean = false
+    @Volatile var clientAliasCalls: Int = 0
+    @Volatile var lastIssuerCount: Int = 0
+    @Volatile var lastKeyTypes: String = ""
+
+    fun toShortString(): String {
+        val srv = if (serverCertChecked) 1 else 0
+        return "srv=$srv,cli=$clientAliasCalls/iss=$lastIssuerCount"
+    }
+}
+
+/**
  * Pure-JVM store for Android TV Remote v2 RSA-2048 keypair, self-signed X.509v3 certificate,
  * pairing status flag, mutual-TLS [SSLContext], and Polo pairing secret verification.
  */
@@ -77,33 +93,40 @@ class TvCertStore(
     }
 
     /**
-     * Builds a TLSv1.2+ [SSLContext] configured with an unconditional client [X509ExtendedKeyManager]
+     * Builds a TLS [SSLContext] configured with an unconditional client [X509ExtendedKeyManager]
      * (Android Conscrypt's default KeyManager filters by server `certificate_authorities` issuers and
-     * omits self-signed client certs on port 6466) and a local-only TrustManager for the TV.
+     * omits self-signed client certs on port 6466), disabled client session caching (prevents stale
+     * cross-port resumption between 6467 and 6466), and a local-only TrustManager for the TV.
      */
-    fun createSslContext(): SSLContext {
+    fun createSslContext(trace: TlsHandshakeTrace? = null): SSLContext {
         val (privateKey, cert) = ensureKeyAndCert()
         val forceClientKeyManager = object : X509ExtendedKeyManager() {
-            private fun supportsRsa(keyTypes: Array<out String>?): Boolean =
-                keyTypes == null || keyTypes.isEmpty() || keyTypes.any { it.contains("RSA", ignoreCase = true) }
-
             private fun supportsRsa(keyType: String?): Boolean =
                 keyType == null || keyType.contains("RSA", ignoreCase = true)
 
+            private fun recordClientSelection(keyTypes: Array<out String>?, issuers: Array<out Principal>?): String {
+                trace?.let {
+                    it.clientAliasCalls += 1
+                    it.lastIssuerCount = issuers?.size ?: 0
+                    it.lastKeyTypes = keyTypes?.joinToString(",").orEmpty()
+                }
+                return CLIENT_KEY_ALIAS
+            }
+
             override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> =
-                if (supportsRsa(keyType)) arrayOf(CLIENT_KEY_ALIAS) else emptyArray()
+                arrayOf(CLIENT_KEY_ALIAS)
 
             override fun chooseClientAlias(
                 keyType: Array<out String>?,
                 issuers: Array<out Principal>?,
                 socket: Socket?
-            ): String? = if (supportsRsa(keyType)) CLIENT_KEY_ALIAS else null
+            ): String = recordClientSelection(keyType, issuers)
 
             override fun chooseEngineClientAlias(
                 keyType: Array<out String>?,
                 issuers: Array<out Principal>?,
                 engine: SSLEngine?
-            ): String? = if (supportsRsa(keyType)) CLIENT_KEY_ALIAS else null
+            ): String = recordClientSelection(keyType, issuers)
 
             override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> =
                 if (supportsRsa(keyType)) arrayOf(CLIENT_KEY_ALIAS) else emptyArray()
@@ -132,13 +155,18 @@ class TvCertStore(
             }
 
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                trace?.serverCertChecked = true
                 require(!chain.isNullOrEmpty()) { "Empty server certificate chain" }
             }
 
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
-        return SSLContext.getInstance("TLSv1.2").apply {
+        return SSLContext.getInstance("TLS").apply {
             init(arrayOf<KeyManager>(forceClientKeyManager), arrayOf<TrustManager>(trustLocalTv), SecureRandom())
+            runCatching {
+                clientSessionContext?.sessionCacheSize = 0
+                clientSessionContext?.sessionTimeout = 0
+            }
         }
     }
 
@@ -155,8 +183,10 @@ class TvCertStore(
             val privRsa = privateKey as? RSAPrivateCrtKey ?: return null
             val pubRsa = cert.publicKey as? RSAPublicKey ?: return null
             if (privRsa.modulus != pubRsa.modulus) return null
-            // If unpaired and upgrading from a legacy v2.0.0 cert without BasicConstraints, regenerate cleanly.
-            if (!isPaired && cert.basicConstraints < 0) return null
+            // If unpaired and upgrading from legacy v2.0.0/v2.0.1 cert, regenerate clean leaf client cert.
+            if (!isPaired && (cert.basicConstraints >= 0 || cert.keyUsage == null || cert.extendedKeyUsage == null)) {
+                return null
+            }
             privateKey to cert
         } catch (_: Throwable) {
             null
@@ -207,15 +237,28 @@ class TvCertStore(
             derTime(notAfter)
         )
 
-        // X.509v3 Extensions matching androidtvremote2:
-        // - BasicConstraints (OID 2.5.29.19): cA=TRUE, pathLenConstraint=0 (non-critical)
-        // - SubjectAlternativeName (OID 2.5.29.17): dNSName="tv360-bridge" (non-critical)
+        // RFC 5280 leaf client X.509v3 extensions:
+        // - BasicConstraints (OID 2.5.29.19): cA=FALSE (empty SEQUENCE in DER, non-critical)
+        // - KeyUsage (OID 2.5.29.15, critical): digitalSignature (bit 0) | keyEncipherment (bit 2)
+        // - ExtendedKeyUsage (OID 2.5.29.37): id-kp-clientAuth + id-kp-serverAuth
+        // - SubjectAlternativeName (OID 2.5.29.17): dNSName="atvremote"
         val basicConstraintsExt = derSequence(
             derOid(intArrayOf(2, 5, 29, 19)),
+            derOctetString(derSequence())
+        )
+        val keyUsageExt = derSequence(
+            derOid(intArrayOf(2, 5, 29, 15)),
+            byteArrayOf(0x01, 0x01, 0xFF.toByte()), // critical = TRUE
+            derOctetString(
+                derWrap(0x03, byteArrayOf(0x05, 0xA0.toByte())) // BIT STRING: 5 unused bits, bits 0 & 2 set
+            )
+        )
+        val ekuExt = derSequence(
+            derOid(intArrayOf(2, 5, 29, 37)),
             derOctetString(
                 derSequence(
-                    byteArrayOf(0x01, 0x01, 0xFF.toByte()), // BOOLEAN TRUE
-                    derInteger(BigInteger.ZERO)             // pathLenConstraint = 0
+                    derOid(intArrayOf(1, 3, 6, 1, 5, 5, 7, 3, 2)), // id-kp-clientAuth
+                    derOid(intArrayOf(1, 3, 6, 1, 5, 5, 7, 3, 1))  // id-kp-serverAuth
                 )
             )
         )
@@ -223,11 +266,11 @@ class TvCertStore(
             derOid(intArrayOf(2, 5, 29, 17)),
             derOctetString(
                 derSequence(
-                    derWrap(0x82, "tv360-bridge".toByteArray(Charsets.US_ASCII)) // [2] IMPLICIT dNSName
+                    derWrap(0x82, "atvremote".toByteArray(Charsets.US_ASCII)) // [2] IMPLICIT dNSName
                 )
             )
         )
-        val extensions = derExplicitTag(3, derSequence(basicConstraintsExt, sanExt))
+        val extensions = derExplicitTag(3, derSequence(basicConstraintsExt, keyUsageExt, ekuExt, sanExt))
 
         val tbsCertificate = derSequence(
             derExplicitTag(0, derInteger(BigInteger.valueOf(2))), // v3 = 2

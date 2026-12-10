@@ -34,7 +34,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var txtMqttStatus: TextView
     private lateinit var txtRemoteV2Status: TextView
-    private lateinit var txtAccessibilityStatus: TextView
+    private lateinit var txtOverlayStatus: TextView
     private lateinit var txtBatteryStatus: TextView
     private lateinit var txtEngineStatus: TextView
     private lateinit var txtPairingBig: TextView
@@ -55,7 +55,7 @@ class MainActivity : AppCompatActivity() {
 
         txtMqttStatus = findViewById(R.id.txtMqttStatus)
         txtRemoteV2Status = findViewById(R.id.txtRemoteV2Status)
-        txtAccessibilityStatus = findViewById(R.id.txtAccessibilityStatus)
+        txtOverlayStatus = findViewById(R.id.txtOverlayStatus)
         txtBatteryStatus = findViewById(R.id.txtBatteryStatus)
         txtEngineStatus = findViewById(R.id.txtEngineStatus)
         txtPairingBig = findViewById(R.id.txtPairingBig)
@@ -78,7 +78,7 @@ class MainActivity : AppCompatActivity() {
         val btnStop = findViewById<Button>(R.id.btnStopService)
         val btnPairRemoteV2 = findViewById<Button>(R.id.btnPairRemoteV2)
         val btnBatteryOptimization = findViewById<Button>(R.id.btnBatteryOptimization)
-        val btnAccessibility = findViewById<Button>(R.id.btnAccessibility)
+        val btnOverlayPermission = findViewById<Button>(R.id.btnOverlayPermission)
         val btnTestAdb = findViewById<Button>(R.id.btnTestAdb)
 
         btnStart.setOnClickListener {
@@ -132,16 +132,8 @@ class MainActivity : AppCompatActivity() {
             openBatteryOptimizationSettings()
         }
 
-        btnAccessibility.setOnClickListener {
-            try {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            } catch (_: Throwable) {
-                Toast.makeText(
-                    this,
-                    "Vào Cài đặt → Tùy chọn thiết bị → Hỗ trợ tiếp cận để bật TV360 Bridge",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+        btnOverlayPermission.setOnClickListener {
+            openOverlayPermissionSettings()
         }
 
         btnTestAdb.setOnClickListener {
@@ -170,10 +162,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val overlayOk = isOverlayPermissionGrantedNow()
         val accReady = TvAccessibilityService.isEnabled()
         val batteryOk = isBatteryUnrestrictedNow()
         BridgeStateStore.update {
             it.copy(
+                overlayReady = overlayOk,
                 accessibilityReady = accReady,
                 batteryUnrestricted = batteryOk
             )
@@ -200,12 +194,15 @@ class MainActivity : AppCompatActivity() {
         txtRemoteV2Status.text = remoteLabel
         txtRemoteV2Status.setTextColor(Color.parseColor(remoteColor))
 
-        if (st.accessibilityReady) {
-            txtAccessibilityStatus.text = "Trợ năng dự phòng: Đã bật ✅"
-            txtAccessibilityStatus.setTextColor(Color.parseColor("#34D399"))
+        if (st.overlayReady) {
+            txtOverlayStatus.text = "Mở YouTube từ nền (Hiển thị trên app khác): Đã bật ✅"
+            txtOverlayStatus.setTextColor(Color.parseColor("#34D399"))
+        } else if (st.accessibilityReady) {
+            txtOverlayStatus.text = "Mở YouTube từ nền (Trợ năng): Đã bật ✅"
+            txtOverlayStatus.setTextColor(Color.parseColor("#34D399"))
         } else {
-            txtAccessibilityStatus.text = "Trợ năng dự phòng: Chưa bật"
-            txtAccessibilityStatus.setTextColor(Color.parseColor("#FBBF24"))
+            txtOverlayStatus.text = "Mở YouTube từ nền (Hiển thị trên app khác): Chưa bật"
+            txtOverlayStatus.setTextColor(Color.parseColor("#FBBF24"))
         }
 
         if (st.batteryUnrestricted) {
@@ -352,6 +349,42 @@ class MainActivity : AppCompatActivity() {
                 "Vào Cài đặt → Ứng dụng → TV360 Bridge → Pin → Không tối ưu hóa",
                 Toast.LENGTH_LONG
             ).show()
+        }
+    }
+
+    private fun openOverlayPermissionSettings() {
+        if (isOverlayPermissionGrantedNow()) {
+            Toast.makeText(
+                this,
+                "Đã bật Hiển thị trên ứng dụng khác — mở YouTube từ nền 100% ✅",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val candidates = listOf(
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+        )
+        for (intent in candidates) {
+            try {
+                startActivity(intent)
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        Toast.makeText(
+            this,
+            "Vào Cài đặt → Ứng dụng → Quyền truy cập ứng dụng đặc biệt → Hiển thị trên các ứng dụng khác → bật TV360 Bridge",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    private fun isOverlayPermissionGrantedNow(): Boolean {
+        return try {
+            Settings.canDrawOverlays(this)
+        } catch (_: Throwable) {
+            false
         }
     }
 

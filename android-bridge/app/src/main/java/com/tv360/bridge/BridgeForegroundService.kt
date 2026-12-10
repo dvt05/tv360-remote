@@ -309,6 +309,7 @@ class BridgeForegroundService : Service() {
                 running = true,
                 mqttStatus = "Đang kết nối MQTT Cloud...",
                 mqttConnected = false,
+                overlayReady = executor.isOverlayPermissionGranted(),
                 accessibilityReady = TvAccessibilityService.isEnabled(),
                 batteryUnrestricted = executor.isBatteryOptimizationIgnored()
             )
@@ -458,6 +459,7 @@ class BridgeForegroundService : Service() {
         val pairState = remoteClient.pairingState
         val pairLower = pairState.name.lowercase(Locale.US)
         val adbOk = adbClient.isConnected
+        val overlayOk = executor.isOverlayPermissionGranted()
         val accOk = TvAccessibilityService.isEnabled()
         val batteryOk = executor.isBatteryOptimizationIgnored()
 
@@ -468,8 +470,9 @@ class BridgeForegroundService : Service() {
                 "Remote v2 (6466) ✅ — Bất tử sau mất điện"
             }
             adbOk -> "ADB Nội bộ (127.0.0.1:5555) ✅ — Đầy đủ 100% phím"
+            overlayOk -> "Hiển thị trên app khác ✅ — Mở YouTube & TV360 từ nền 100%"
             accOk -> "Trợ năng dự phòng ⚠️ — Hãy ghép Remote v2 để bấm D-Pad/Số"
-            else -> "Chế độ Cơ bản ⚠️ — Hãy bấm Ghép Remote v2 bên dưới"
+            else -> "Chế độ Cơ bản ⚠️ — Hãy ghép Remote v2 hoặc bật Mở YouTube từ nền"
         }
 
         BridgeStateStore.update {
@@ -477,6 +480,7 @@ class BridgeForegroundService : Service() {
                 remoteV2Ready = remoteOk,
                 pairingState = pairLower,
                 adbReady = adbOk,
+                overlayReady = overlayOk,
                 accessibilityReady = accOk,
                 batteryUnrestricted = batteryOk,
                 screenTitle = TvAccessibilityService.lastScreenTitle,

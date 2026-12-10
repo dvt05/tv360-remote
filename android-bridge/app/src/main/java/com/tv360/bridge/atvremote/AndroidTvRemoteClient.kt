@@ -47,7 +47,8 @@ class AndroidTvRemoteClient(
     private val pairingPort: Int = PAIRING_PORT,
     private val remotePort: Int = REMOTE_PORT,
     private val postPairingConnectDelayMs: Long = POST_PAIRING_CONNECT_DELAY_MS,
-    private val handshakeDropRetryMs: Long = HANDSHAKE_DROP_RETRY_MS
+    private val handshakeDropRetryMs: Long = HANDSHAKE_DROP_RETRY_MS,
+    private val candidateHostsProvider: (String?) -> List<String> = Companion::discoverCandidateHosts
 ) {
 
     private data class PairingSession(
@@ -177,10 +178,9 @@ class AndroidTvRemoteClient(
 
             return try {
                 val (_, clientCert) = certStore.ensureKeyAndCert()
-                val sslContext = certStore.createSslContext()
 
                 val (socket, host) = connectTlsWithProbe(
-                    sslContext = sslContext,
+                    sslContextFactory = { trace -> certStore.createSslContext(trace) },
                     port = pairingPort,
                     readTimeoutMs = PAIRING_READ_TIMEOUT_MS,
                     preferredHost = lastGoodHost,
@@ -232,7 +232,8 @@ class AndroidTvRemoteClient(
 
                 lastGoodHost = host
                 val serverLabel = ack.serverName.ifBlank { host }
-                updateState(false, PairingState.AWAITING_CODE, "TV ($serverLabel) đang hiện mã 6 ký tự")
+                val negotiatedProto = socket.session.protocol ?: "TLS"
+                updateState(false, PairingState.AWAITING_CODE, "TV ($serverLabel, $negotiatedProto) đang hiện mã 6 ký tự")
                 Result.success("TV ($serverLabel) đang hiển thị mã ghép 6 ký tự")
             } catch (e: Throwable) {
                 closePairingSocketsIfCurrent(mySeq)
@@ -396,7 +397,7 @@ class AndroidTvRemoteClient(
 
     private fun probeAvailabilityWhenUnpaired() {
         if (shuttingDown.get() || certStore.isPaired || pairingInProgress.get() || activePairing != null) return
-        val reachable = discoverCandidateHosts(lastGoodHost).any { host ->
+        val reachable = candidateHostsProvider(lastGoodHost).any { host ->
             val probe = Socket()
             try {
                 probe.connect(InetSocketAddress(host, pairingPort), CONNECT_TIMEOUT_MS)
@@ -445,9 +446,8 @@ class AndroidTvRemoteClient(
         var quickRetryMs: Long? = null
         var shouldReschedule = true
         try {
-            val sslContext = certStore.createSslContext()
             val (socket, host) = connectTlsWithProbe(
-                sslContext = sslContext,
+                sslContextFactory = { trace -> certStore.createSslContext(trace) },
                 port = remotePort,
                 readTimeoutMs = PAIRING_READ_TIMEOUT_MS,
                 preferredHost = lastGoodHost,
@@ -456,6 +456,7 @@ class AndroidTvRemoteClient(
             )
             // Keep read infinite once TLS handshake completes; server pings keep the session alive.
             socket.soTimeout = 0
+            val negotiatedProto = socket.session.protocol ?: "TLS"
             val newSession = RemoteSession(socket, socket.inputStream, socket.outputStream, host)
             val promoted = remoteSockets.promoteToActive(
                 socket,
@@ -493,17 +494,17 @@ class AndroidTvRemoteClient(
                     is TvRemoteEvent.RemoteSetActive -> {
                         val reply = ProtoWire.encodeRemoteSetActive(negotiatedFeatures)
                         if (sendSessionFrame(session, reply).isFailure) break
-                        sessionReady = ensureSessionReady(sessionReady, host)
+                        sessionReady = ensureSessionReady(sessionReady, host, negotiatedProto)
                     }
 
                     is TvRemoteEvent.RemotePingRequest -> {
                         val pong = ProtoWire.encodeRemotePingResponse(event.val1)
                         if (sendSessionFrame(session, pong).isFailure) break
-                        sessionReady = ensureSessionReady(sessionReady, host)
+                        sessionReady = ensureSessionReady(sessionReady, host, negotiatedProto)
                     }
 
                     is TvRemoteEvent.RemoteStart -> {
-                        sessionReady = ensureSessionReady(sessionReady, host)
+                        sessionReady = ensureSessionReady(sessionReady, host, negotiatedProto)
                         onTvPowerChanged(event.started)
                     }
 
@@ -544,7 +545,9 @@ class AndroidTvRemoteClient(
         } catch (dropEx: TlsHandshakeDropException) {
             val locallyCancelled = (session?.closedLocally == true) || isRemoteAborted(myRemoteSeq)
             if (!locallyCancelled) {
-                val reason = "${dropEx.cause?.javaClass?.simpleName ?: "IOException"}: ${dropEx.cause?.message ?: "TLS socket closed"}"
+                val rootCause = dropEx.cause
+                val baseReason = "${rootCause?.javaClass?.simpleName ?: "IOException"}: ${rootCause?.message ?: "TLS socket closed"}"
+                val reason = if (dropEx.diagnostic.isNotBlank()) "$baseReason [${dropEx.diagnostic}]" else baseReason
                 val outcome = handleHandshakeRejection(reason)
                 quickRetryMs = outcome.first
                 shouldReschedule = outcome.second
@@ -641,75 +644,160 @@ class AndroidTvRemoteClient(
     }
 
     /**
-     * Connects to [port] over TLS by trying `127.0.0.1` first (unless [preferredHost] already succeeded),
-     * falling back to all non-loopback UP IPv4 addresses on local [NetworkInterface]s.
+     * Connects to [port] over TLS across candidate hosts (RFC1918 LAN IPv4 first, then `127.0.0.1`).
+     * For each TCP-reachable host, attempts OS-default TLS first and falls back to strict `TLSv1.2`
+     * on handshake drop; if a host still rejects TLS, continues probing remaining hosts before failing
+     * with a compact 1-line TLS diagnostic trace.
      */
     private fun connectTlsWithProbe(
-        sslContext: SSLContext,
+        sslContextFactory: (TlsHandshakeTrace) -> SSLContext,
         port: Int,
         readTimeoutMs: Int,
         preferredHost: String?,
         slot: SocketSlot,
         isAborted: () -> Boolean
     ): Pair<SSLSocket, String> {
-        val hosts = discoverCandidateHosts(preferredHost)
+        val hosts = candidateHostsProvider(preferredHost)
         var lastConnectError: IOException? = null
+        var lastHandshakeError: Throwable? = null
+        val diagEntries = ArrayList<String>(hosts.size)
 
         for (host in hosts) {
-            val rawSocket = Socket()
-            if (!slot.publishConnectSocket(rawSocket, isAborted)) {
-                closeQuietly(rawSocket)
-                throw IOException("Đã hủy kết nối")
-            }
-            try {
-                rawSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-            } catch (io: IOException) {
-                slot.clearConnectSocket(rawSocket)
-                closeQuietly(rawSocket)
-                lastConnectError = io
-                continue
-            }
+            if (isAborted()) throw IOException("Đã hủy kết nối")
 
-            // TCP connected on `host:port` — atomically promote connectSocket -> tlsSocket before handshake.
-            val sslSocket = (sslContext.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
-                useClientMode = true
-                soTimeout = readTimeoutMs
-                val allowedProtocols = supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }
-                if (allowedProtocols.isNotEmpty()) {
-                    enabledProtocols = allowedProtocols.toTypedArray()
+            val defaultTrace = TlsHandshakeTrace()
+            val defaultOutcome = attemptSingleTlsHandshake(
+                sslContext = sslContextFactory(defaultTrace),
+                host = host,
+                port = port,
+                readTimeoutMs = readTimeoutMs,
+                forceTls12Only = false,
+                slot = slot,
+                isAborted = isAborted
+            )
+            when (defaultOutcome) {
+                is HandshakeAttempt.Success -> return defaultOutcome.socket to host
+                is HandshakeAttempt.TcpConnectFailed -> {
+                    lastConnectError = defaultOutcome.error
+                    continue
+                }
+                is HandshakeAttempt.Aborted -> throw defaultOutcome.error
+                is HandshakeAttempt.Timeout -> throw defaultOutcome.error
+                is HandshakeAttempt.TlsFailed -> {
+                    var hostDiag = "$host(def:${defaultTrace.toShortString()}"
+                    var hostError: Throwable = defaultOutcome.error
+
+                    if (defaultOutcome.canRetryTls12 && !isAborted()) {
+                        val tls12Trace = TlsHandshakeTrace()
+                        val tls12Outcome = attemptSingleTlsHandshake(
+                            sslContext = sslContextFactory(tls12Trace),
+                            host = host,
+                            port = port,
+                            readTimeoutMs = readTimeoutMs,
+                            forceTls12Only = true,
+                            slot = slot,
+                            isAborted = isAborted
+                        )
+                        when (tls12Outcome) {
+                            is HandshakeAttempt.Success -> return tls12Outcome.socket to host
+                            is HandshakeAttempt.Aborted -> throw tls12Outcome.error
+                            is HandshakeAttempt.Timeout -> throw tls12Outcome.error
+                            is HandshakeAttempt.TcpConnectFailed -> {
+                                hostDiag += ";1.2:tcp-err"
+                            }
+                            is HandshakeAttempt.TlsFailed -> {
+                                hostDiag += ";1.2:${tls12Trace.toShortString()}"
+                                hostError = tls12Outcome.error
+                            }
+                        }
+                    }
+                    diagEntries += "$hostDiag)"
+                    lastHandshakeError = hostError
                 }
             }
-            if (!slot.promoteToTls(rawSocket, sslSocket, isAborted)) {
-                slot.clearConnectSocket(rawSocket)
-                closeQuietly(sslSocket)
-                throw IOException("Đã hủy kết nối")
-            }
-            try {
-                sslSocket.startHandshake()
-                return sslSocket to host
-            } catch (sslEx: SSLException) {
-                slot.clearTlsSocket(sslSocket)
-                closeQuietly(sslSocket)
-                throw sslEx
-            } catch (timeoutEx: SocketTimeoutException) {
-                slot.clearTlsSocket(sslSocket)
-                closeQuietly(sslSocket)
-                throw timeoutEx
-            } catch (ioEx: IOException) {
-                slot.clearTlsSocket(sslSocket)
-                closeQuietly(sslSocket)
-                throw TlsHandshakeDropException(ioEx)
-            } catch (t: Throwable) {
-                slot.clearTlsSocket(sslSocket)
-                closeQuietly(sslSocket)
-                throw t
-            }
+        }
+
+        if (lastHandshakeError != null) {
+            val diag = diagEntries.joinToString(" | ")
+            throw TlsHandshakeDropException(lastHandshakeError, diag)
         }
 
         throw ConnectAttemptFailedException(
             "Không kết nối được cổng $port trên ${hosts.joinToString(", ")}",
             lastConnectError
         )
+    }
+
+    private sealed class HandshakeAttempt {
+        data class Success(val socket: SSLSocket) : HandshakeAttempt()
+        data class TcpConnectFailed(val error: IOException) : HandshakeAttempt()
+        data class Aborted(val error: IOException) : HandshakeAttempt()
+        data class Timeout(val error: SocketTimeoutException) : HandshakeAttempt()
+        data class TlsFailed(val error: Throwable, val canRetryTls12: Boolean) : HandshakeAttempt()
+    }
+
+    private fun attemptSingleTlsHandshake(
+        sslContext: SSLContext,
+        host: String,
+        port: Int,
+        readTimeoutMs: Int,
+        forceTls12Only: Boolean,
+        slot: SocketSlot,
+        isAborted: () -> Boolean
+    ): HandshakeAttempt {
+        val rawSocket = Socket()
+        if (!slot.publishConnectSocket(rawSocket, isAborted)) {
+            closeQuietly(rawSocket)
+            return HandshakeAttempt.Aborted(IOException("Đã hủy kết nối"))
+        }
+        try {
+            rawSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+        } catch (io: IOException) {
+            slot.clearConnectSocket(rawSocket)
+            closeQuietly(rawSocket)
+            return if (isAborted()) {
+                HandshakeAttempt.Aborted(IOException("Đã hủy kết nối"))
+            } else {
+                HandshakeAttempt.TcpConnectFailed(io)
+            }
+        }
+
+        val sslSocket = (sslContext.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket).apply {
+            useClientMode = true
+            soTimeout = readTimeoutMs
+            if (forceTls12Only && supportedProtocols.contains("TLSv1.2")) {
+                enabledProtocols = arrayOf("TLSv1.2")
+            }
+        }
+        val canRetryTls12 = !forceTls12Only &&
+            sslSocket.supportedProtocols.contains("TLSv1.2") &&
+            sslSocket.enabledProtocols.any { it != "TLSv1.2" }
+
+        if (!slot.promoteToTls(rawSocket, sslSocket, isAborted)) {
+            slot.clearConnectSocket(rawSocket)
+            closeQuietly(sslSocket)
+            return HandshakeAttempt.Aborted(IOException("Đã hủy kết nối"))
+        }
+        return try {
+            sslSocket.startHandshake()
+            HandshakeAttempt.Success(sslSocket)
+        } catch (timeoutEx: SocketTimeoutException) {
+            slot.clearTlsSocket(sslSocket)
+            closeQuietly(sslSocket)
+            if (isAborted()) HandshakeAttempt.Aborted(IOException("Đã hủy kết nối")) else HandshakeAttempt.Timeout(timeoutEx)
+        } catch (sslEx: SSLException) {
+            slot.clearTlsSocket(sslSocket)
+            closeQuietly(sslSocket)
+            if (isAborted()) HandshakeAttempt.Aborted(IOException("Đã hủy kết nối")) else HandshakeAttempt.TlsFailed(sslEx, canRetryTls12)
+        } catch (ioEx: IOException) {
+            slot.clearTlsSocket(sslSocket)
+            closeQuietly(sslSocket)
+            if (isAborted()) HandshakeAttempt.Aborted(IOException("Đã hủy kết nối")) else HandshakeAttempt.TlsFailed(ioEx, canRetryTls12)
+        } catch (t: Throwable) {
+            slot.clearTlsSocket(sslSocket)
+            closeQuietly(sslSocket)
+            throw t
+        }
     }
 
     private fun isPairingAborted(expectedPairingSeq: Long): Boolean =
@@ -834,10 +922,10 @@ class AndroidTvRemoteClient(
         }
     }
 
-    private fun ensureSessionReady(alreadyReady: Boolean, host: String): Boolean {
+    private fun ensureSessionReady(alreadyReady: Boolean, host: String, protocol: String = "TLS"): Boolean {
         if (alreadyReady) return true
         backoffMs = INITIAL_BACKOFF_MS
-        updateState(true, PairingState.PAIRED, "Remote v2 đã kết nối ($host)")
+        updateState(true, PairingState.PAIRED, "Remote v2 đã kết nối ($host, $protocol)")
         return true
     }
 
@@ -857,7 +945,8 @@ class AndroidTvRemoteClient(
 
     private class ConnectAttemptFailedException(message: String, cause: Throwable?) : IOException(message, cause)
 
-    private class TlsHandshakeDropException(cause: Throwable) : IOException(cause.message, cause)
+    private class TlsHandshakeDropException(cause: Throwable, val diagnostic: String = "") :
+        IOException(cause.message, cause)
 
     companion object {
         const val PAIRING_PORT = 6467
@@ -878,8 +967,7 @@ class AndroidTvRemoteClient(
         private const val MAX_BACKOFF_MS = 30_000L
 
         internal fun discoverCandidateHosts(preferredHost: String? = null): List<String> {
-            val localCandidates = LinkedHashSet<String>()
-            localCandidates += "127.0.0.1"
+            val lanIps = ArrayList<String>()
             try {
                 val interfaces = NetworkInterface.getNetworkInterfaces()
                 while (interfaces != null && interfaces.hasMoreElements()) {
@@ -888,23 +976,55 @@ class AndroidTvRemoteClient(
                     val addrs = nif.inetAddresses
                     while (addrs.hasMoreElements()) {
                         val addr = addrs.nextElement()
-                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                            addr.hostAddress?.let { localCandidates += it }
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            addr.hostAddress?.let { lanIps += it }
                         }
                     }
                 }
             } catch (_: Throwable) {
                 // Keep loopback candidate even if NetworkInterface enumeration is restricted.
             }
-            if (preferredHost.isNullOrBlank() || preferredHost !in localCandidates) {
-                return localCandidates.toList()
+            return orderCandidateHosts(lanIps, preferredHost)
+        }
+
+        internal fun orderCandidateHosts(
+            discoveredLanHosts: List<String>,
+            preferredHost: String? = null
+        ): List<String> {
+            val rfc1918 = LinkedHashSet<String>()
+            val otherNonLoopback = LinkedHashSet<String>()
+            for (raw in discoveredLanHosts) {
+                val ip = raw.trim()
+                if (ip.isEmpty() || ip.startsWith("127.") || ip.startsWith("169.254.")) continue
+                if (isRfc1918Ipv4(ip)) {
+                    rfc1918 += ip
+                } else {
+                    otherNonLoopback += ip
+                }
+            }
+            val ordered = LinkedHashSet<String>()
+            ordered += rfc1918
+            ordered += "127.0.0.1"
+            ordered += otherNonLoopback
+
+            if (preferredHost.isNullOrBlank() || preferredHost !in ordered) {
+                return ordered.toList()
             }
             return buildList {
                 add(preferredHost)
-                for (host in localCandidates) {
+                for (host in ordered) {
                     if (host != preferredHost) add(host)
                 }
             }
+        }
+
+        private fun isRfc1918Ipv4(ip: String): Boolean {
+            if (ip.startsWith("192.168.") || ip.startsWith("10.")) return true
+            if (ip.startsWith("172.")) {
+                val secondOctet = ip.substringAfter("172.").substringBefore('.').toIntOrNull() ?: return false
+                return secondOctet in 16..31
+            }
+            return false
         }
     }
 }

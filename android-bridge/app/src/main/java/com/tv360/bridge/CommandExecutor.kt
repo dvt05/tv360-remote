@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.provider.Settings
 import com.tv360.bridge.atvremote.AndroidTvRemoteClient
 import kotlinx.coroutines.delay
 import org.json.JSONObject
@@ -88,6 +89,14 @@ class CommandExecutor(
     fun isBatteryOptimizationIgnored(): Boolean {
         return try {
             powerManager.isIgnoringBatteryOptimizations(context.packageName)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun isOverlayPermissionGranted(): Boolean {
+        return try {
+            Settings.canDrawOverlays(context)
         } catch (_: Throwable) {
             false
         }
@@ -176,7 +185,7 @@ class CommandExecutor(
                         lastAppLabel = "Trang chủ Android TV"
                         ExecResult(
                             ok = true,
-                            detail = formatIntentLaunchDetail("Intent HOME", Build.VERSION.SDK_INT)
+                            detail = formatIntentLaunchDetail("Intent HOME", Build.VERSION.SDK_INT, isOverlayPermissionGranted())
                         )
                     } catch (e: Throwable) {
                         ExecResult(ok = false, error = "Không về được Trang chủ: ${e.message ?: "BAL bị chặn"}")
@@ -366,6 +375,30 @@ class CommandExecutor(
             }
         }
 
+        val overlayGranted = isOverlayPermissionGranted()
+
+        // Tầng 2b: Quyền Hiển thị trên ứng dụng khác (vượt BAL chính thức trên Android 10-14 khi Box ẩn Trợ năng)
+        if (overlayGranted) {
+            for (pkg in YOUTUBE_TARGET_PACKAGES) {
+                val intent = buildYouTubeViewIntent(launchUrl, pkg)
+                if (pkg == null && intent.resolveActivity(context.packageManager) == null) continue
+                try {
+                    context.startActivity(intent)
+                    lastAppLabel = "YouTube"
+                    lastYouTubeTitle = resolved.title
+                    return ExecResult(
+                        ok = true,
+                        detail = formatIntentLaunchDetail(
+                            "Mở YouTube: ${resolved.title}",
+                            Build.VERSION.SDK_INT,
+                            overlayGranted = true
+                        )
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
         // Tầng 3: ADB am start
         if (adbClient.ensureConnected()) {
             val safeUrl = escapeSingleQuotes(launchUrl)
@@ -396,7 +429,8 @@ class CommandExecutor(
                     ok = true,
                     detail = formatIntentLaunchDetail(
                         "Intent mở YouTube: ${resolved.title}",
-                        Build.VERSION.SDK_INT
+                        Build.VERSION.SDK_INT,
+                        overlayGranted = overlayGranted
                     )
                 )
             } catch (_: Throwable) {
@@ -442,8 +476,10 @@ class CommandExecutor(
             }
         }
 
-        // Trên Android 10+, thử kết nối & mở qua ADB monkey trước startActivity để tránh bị BAL chặn im lặng
-        if (shouldPreferAdbBeforeStartActivity(Build.VERSION.SDK_INT) && adbClient.ensureConnected()) {
+        val overlayGranted = isOverlayPermissionGranted()
+
+        // Trên Android 10+ (khi chưa có quyền Hiển thị trên ứng dụng khác), thử ADB monkey trước startActivity để tránh bị BAL chặn im lặng
+        if (shouldPreferAdbBeforeStartActivity(Build.VERSION.SDK_INT, overlayGranted) && adbClient.ensureConnected()) {
             for (pkg in candidates) {
                 if (launchPackageViaAdb(pkg)) {
                     lastAppLabel = displayName
@@ -452,7 +488,7 @@ class CommandExecutor(
             }
         }
 
-        // Tầng 2: Intent trực tiếp
+        // Tầng 2: Intent trực tiếp (vượt BAL 100% khi có SYSTEM_ALERT_WINDOW)
         for (pkg in candidates) {
             val intent = resolveLaunchIntent(pkg) ?: continue
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -461,7 +497,7 @@ class CommandExecutor(
                 lastAppLabel = displayName
                 return ExecResult(
                     ok = true,
-                    detail = formatIntentLaunchDetail("Mở $displayName ($pkg)", Build.VERSION.SDK_INT)
+                    detail = formatIntentLaunchDetail("Mở $displayName ($pkg)", Build.VERSION.SDK_INT, overlayGranted)
                 )
             } catch (_: Throwable) {
             }
@@ -578,12 +614,14 @@ class CommandExecutor(
 
         val pairingLower = remoteClient.pairingState.name.lowercase(Locale.US)
         val adbOk = adbClient.isConnected
+        val overlayOk = isOverlayPermissionGranted()
         val accOk = TvAccessibilityService.isEnabled()
         val batteryOk = isBatteryOptimizationIgnored()
 
         val engine = when {
             remoteConnected -> "atv_remote_v2"
             adbOk -> "adb"
+            overlayOk -> "overlay"
             accOk -> "accessibility"
             else -> "basic"
         }
@@ -591,6 +629,7 @@ class CommandExecutor(
         val enginesObj = JSONObject().apply {
             put("remoteV2", if (remoteConnected) "connected" else pairingLower)
             put("adb", adbOk)
+            put("overlay", overlayOk)
             put("accessibility", accOk)
             put("batteryUnrestricted", batteryOk)
         }
@@ -615,7 +654,7 @@ class CommandExecutor(
     }
 
     companion object {
-        const val APP_VERSION = "2.0.1"
+        const val APP_VERSION = "2.0.2"
         private const val KEYCODE_DPAD_CENTER = 23
         private const val KEYCODE_TV = 170
         private const val KEYCODE_WAKEUP = 224
@@ -645,15 +684,21 @@ class CommandExecutor(
 
         fun escapeSingleQuotes(value: String): String = value.replace("'", "'\\''")
 
-        internal fun shouldPreferAdbBeforeStartActivity(sdkInt: Int): Boolean =
-            sdkInt >= Build.VERSION_CODES.Q
+        internal fun shouldPreferAdbBeforeStartActivity(
+            sdkInt: Int,
+            overlayGranted: Boolean = false
+        ): Boolean = sdkInt >= Build.VERSION_CODES.Q && !overlayGranted
 
-        internal fun formatIntentLaunchDetail(baseDetail: String, sdkInt: Int): String =
-            if (sdkInt >= Build.VERSION_CODES.Q) {
-                "$baseDetail (⚠️ Android 10+ có thể chặn mở từ nền — hãy ghép Remote v2 hoặc bật Trợ năng)"
-            } else {
-                baseDetail
-            }
+        internal fun formatIntentLaunchDetail(
+            baseDetail: String,
+            sdkInt: Int,
+            overlayGranted: Boolean = false
+        ): String = when {
+            sdkInt >= Build.VERSION_CODES.Q && overlayGranted -> "$baseDetail (vượt chạy ngầm ✅)"
+            sdkInt >= Build.VERSION_CODES.Q ->
+                "$baseDetail (⚠️ Android 10+ có thể chặn mở từ nền — hãy ghép Remote v2 hoặc bật Hiển thị trên ứng dụng khác)"
+            else -> baseDetail
+        }
 
         /**
          * Chuẩn hóa văn bản tiếng Việt sang ASCII không dấu và đóng gói thành lệnh `adb shell input text`
